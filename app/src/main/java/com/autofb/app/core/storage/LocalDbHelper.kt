@@ -28,6 +28,7 @@ data class CampaignItem(
     val name: String,
     val postText: String,
     val linkUrl: String,
+    val mediaUri: String,
     val intervalMinutes: Int,
     val cooldownEvery: Int,
     val cooldownMinutes: Int,
@@ -215,11 +216,11 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, "autofb_local.
         writableDatabase.delete("groups", "id = ?", arrayOf(id.toString()))
     }
 
-    // --- الحملات والمهام ---
     fun createCampaignWithTasks(
         name: String,
         postText: String,
         linkUrl: String,
+        mediaUri: String,
         accounts: List<FbAccount>,
         groups: List<FbGroup>,
         batchSize: Int,
@@ -229,11 +230,17 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, "autofb_local.
     ): Long {
         val db = writableDatabase
         val accIds = accounts.joinToString(",") { it.id.toString() }
+        val ctype = when {
+            mediaUri.isNotEmpty() -> "media"
+            linkUrl.isNotEmpty() -> "link"
+            else -> "text"
+        }
         val cv = ContentValues().apply {
             put("name", name)
-            put("content_type", if (linkUrl.isNotEmpty()) "link" else "text")
+            put("content_type", ctype)
             put("post_text", postText)
             put("link_url", linkUrl)
+            put("media_uri", mediaUri)
             put("account_ids", accIds)
             put("batch_size", batchSize)
             put("interval_minutes", intervalMinutes)
@@ -270,6 +277,7 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, "autofb_local.
                         c.getString(c.getColumnIndexOrThrow("name")),
                         c.getString(c.getColumnIndexOrThrow("post_text")),
                         c.getString(c.getColumnIndexOrThrow("link_url")),
+                        c.getString(c.getColumnIndexOrThrow("media_uri")) ?: "",
                         c.getInt(c.getColumnIndexOrThrow("interval_minutes")),
                         c.getInt(c.getColumnIndexOrThrow("cooldown_every")),
                         c.getInt(c.getColumnIndexOrThrow("cooldown_minutes")),
@@ -292,6 +300,7 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, "autofb_local.
                     c.getString(c.getColumnIndexOrThrow("name")),
                     c.getString(c.getColumnIndexOrThrow("post_text")),
                     c.getString(c.getColumnIndexOrThrow("link_url")),
+                    c.getString(c.getColumnIndexOrThrow("media_uri")) ?: "",
                     c.getInt(c.getColumnIndexOrThrow("interval_minutes")),
                     c.getInt(c.getColumnIndexOrThrow("cooldown_every")),
                     c.getInt(c.getColumnIndexOrThrow("cooldown_minutes")),
@@ -374,8 +383,8 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, "autofb_local.
         fun normalizeGroupUrl(raw: String): String? {
             val trimmed = raw.trim()
             if (!trimmed.contains("/groups/")) return null
-            val part = trimmed.substringAfter("/groups/").substringBefore("/").substringBefore("?")
-            if (part.isBlank() || part in listOf("joins", "feed", "discover", "create")) return null
+            val part = trimmed.substringAfter("/groups/").substringBefore("/").substringBefore("?").substringBefore("#")
+            if (part.isBlank() || part.lowercase() in listOf("joins", "feed", "discover", "create", "search", "notifications", "category")) return null
             return "https://m.facebook.com/groups/$part"
         }
     }
