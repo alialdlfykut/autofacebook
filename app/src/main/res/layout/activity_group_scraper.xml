@@ -11,7 +11,7 @@
         android:layout_height="wrap_content"
         android:background="@color/primary"
         android:padding="12dp"
-        android:text="⏳ جاري فتح تبويب المجموعات..."
+        android:text="⏳ جاري فتح قائمة مجموعاتك..."
         android:textColor="@color/white"
         android:textSize="13sp"
         android:textStyle="bold" />
@@ -56,7 +56,7 @@
             android:layout_width="wrap_content"
             android:layout_height="42dp"
             android:backgroundTint="@color/primary"
-            android:text="✅ حفظ"
+            android:text="✅ تم الانتهاء"
             android:textColor="@color/white"
             app:cornerRadius="10dp" />
     </LinearLayout>
