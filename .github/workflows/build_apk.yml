@@ -40,8 +40,22 @@ jobs:
       - name: Build Signed APK
         run: gradle assembleDebug -PappVersionCode=${{ github.run_number }}
 
-      - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
+      - name: Publish Direct Download Release
+        uses: softprops/action-gh-release@v2
         with:
-          name: AutoFacebook-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          tag_name: v1.0.${{ github.run_number }}
+          name: AutoFacebook v1.0.${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Notify HuggingFace Server Automatically
+        env:
+          UPDATE_SECRET: ${{ secrets.UPDATE_SECRET }}
+        run: |
+          VER="1.0.${{ github.run_number }}"
+          DL_URL="https://github.com/${{ github.repository }}/releases/download/v${VER}/app-debug.apk"
+          echo "Direct APK URL: $DL_URL"
+          if [ -n "$UPDATE_SECRET" ]; then
+            curl -s -X POST "https://alialdlfy1-arabic-books.hf.space/api/admin/set_update" \
+              -H "Content-Type: application/json" \
+              -d "{\"secret\":\"${UPDATE_SECRET}\",\"latest_version\":\"${VER}\",\"download_url\":\"${DL_URL}\"}"
+          fi
