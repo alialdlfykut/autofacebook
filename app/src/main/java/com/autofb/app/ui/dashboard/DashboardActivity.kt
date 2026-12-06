@@ -10,6 +10,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.autofb.app.R
 import com.autofb.app.core.storage.SessionManager
+import com.autofb.app.core.updater.AppUpdater
 import com.autofb.app.features.accounts.AccountsActivity
 import com.autofb.app.features.campaigns.CampaignsActivity
 import com.autofb.app.features.groups.GroupsActivity
@@ -22,6 +23,9 @@ class DashboardActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_dashboard)
+
+        // فحص التحديثات التلقائي من السيرفر
+        AppUpdater.checkForUpdate(this)
 
         val session = SessionManager(this)
         val tvWelcome = findViewById<TextView>(R.id.tvWelcome)
