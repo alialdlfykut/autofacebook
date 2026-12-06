@@ -21,14 +21,15 @@ class GroupScraperActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var tvStatus: TextView
     private lateinit var tvCount: TextView
+    private lateinit var btnStartScroll: MaterialButton
 
     private val handler = Handler(Looper.getMainLooper())
-    private val collectedGroups = linkedMapOf<String, String>()
+    private val collectedGroups = linkedMapOf<String, String>() // cleanUrl -> originalName
     private var accountId: Long = -1L
     private var isScraping = false
     private var finished = false
     private var noNewCount = 0
-    private var navTried = false
+    private var autoStarted = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,35 +48,49 @@ class GroupScraperActivity : AppCompatActivity() {
         tvStatus = findViewById(R.id.tvScraperStatus)
         tvCount = findViewById(R.id.tvFoundCount)
         webView = findViewById(R.id.webViewScraper)
+        btnStartScroll = findViewById(R.id.btnStartScroll)
 
-        findViewById<MaterialButton>(R.id.btnStartScroll).setOnClickListener {
-            noNewCount = 0
-            isScraping = true
-            tvStatus.text = "🔄 جاري التمرير التلقائي وسحب الكروبات..."
-            handler.removeCallbacksAndMessages(null)
-            runScrollAndExtractStep()
+        btnStartScroll.setOnClickListener {
+            if (isScraping) {
+                // إيقاف التمرير مؤقتاً بدون إغلاق المتصفح
+                isScraping = false
+                handler.removeCallbacksAndMessages(null)
+                btnStartScroll.text = "▶️ سحب"
+                tvStatus.text = "⏸ تم إيقاف التمرير (${collectedGroups.size} كروب). اضغط (✅ تم الانتهاء) للحفظ."
+            } else {
+                startAutoScroll()
+            }
         }
 
         findViewById<MaterialButton>(R.id.btnFinishScrape).setOnClickListener {
             saveAndExit()
         }
 
-        tvStatus.text = "⏳ جاري فتح مجموعات (${acc.fbName})..."
+        tvStatus.text = "⏳ جاري فتح قائمة مجموعات (${acc.fbName})..."
 
+        // حقن الجلسة على نطاق فيسبوك الكامل (سطح المكتب + الموبايل)
         val cm = CookieManager.getInstance()
         cm.removeAllCookies(null)
         cm.flush()
         cm.setAcceptCookie(true)
         acc.cookies.split(";").forEach { part ->
             val trimmed = part.trim()
-            if (trimmed.isNotEmpty()) cm.setCookie("https://m.facebook.com", trimmed)
+            if (trimmed.isNotEmpty()) {
+                cm.setCookie("https://www.facebook.com", trimmed)
+                cm.setCookie("https://m.facebook.com", trimmed)
+            }
         }
         cm.flush()
 
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            userAgentString = "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            // متصفح سطح مكتب لضمان ظهور روابط وأسماء الكروبات الحقيقية
+            userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         }
 
         webView.webViewClient = object : WebViewClient() {
@@ -87,60 +102,25 @@ class GroupScraperActivity : AppCompatActivity() {
                     tvStatus.text = "⚠️ الجلسة منتهية أو تطلب تحققاً أمنياً!"
                     return
                 }
-                if (!navTried) {
-                    navTried = true
-                    handler.postDelayed({ tryNavigateToYourGroups() }, 3000L)
+                if (!autoStarted) {
+                    autoStarted = true
+                    tvStatus.text = "⏳ تم تحميل الصفحة، جاري بدء السحب التلقائي..."
+                    handler.postDelayed({ startAutoScroll() }, 3500L)
                 }
             }
         }
 
-        // فتح تبويب المجموعات مباشرة
-        webView.loadUrl("https://m.facebook.com/groups/?view=group")
+        webView.loadUrl("https://www.facebook.com/groups/joins/?nav_source=tab")
     }
 
-    private fun tryNavigateToYourGroups() {
+    private fun startAutoScroll() {
         if (finished) return
-        val jsNav = """
-            (function() {
-                var all = document.querySelectorAll("a, div[role='tab'], div[role='button'], span");
-                // 1) إذا كنا بالرئيسية نضغط تبويب المجموعات
-                if (window.location.href.indexOf('/groups') === -1) {
-                    for (var i = 0; i < all.length; i++) {
-                        var lbl = (all[i].getAttribute('aria-label') || all[i].innerText || '').trim();
-                        var href = all[i].getAttribute('href') || '';
-                        if (href.indexOf('/groups') !== -1 || lbl === 'المجموعات' || lbl === 'Groups') {
-                            all[i].click();
-                            return 'CLICKED_GROUPS_TAB';
-                        }
-                    }
-                }
-                // 2) داخل المجموعات نضغط تبويب مجموعاتك
-                for (var j = 0; j < all.length; j++) {
-                    var t = (all[j].innerText || all[j].getAttribute('aria-label') || '').trim();
-                    if (t === 'مجموعاتك' || t === 'Your groups' || t === 'المجموعات التي انضممت إليها') {
-                        all[j].click();
-                        return 'CLICKED_YOUR_GROUPS';
-                    }
-                }
-                return 'READY';
-            })();
-        """.trimIndent()
-
-        webView.evaluateJavascript(jsNav) { res ->
-            if (finished) return@evaluateJavascript
-            if (res.contains("CLICKED_GROUPS_TAB")) {
-                tvStatus.text = "⏳ تم فتح تبويب المجموعات، جاري فتح (مجموعاتك)..."
-                handler.postDelayed({ tryNavigateToYourGroups() }, 3000L)
-            } else if (res.contains("CLICKED_YOUR_GROUPS")) {
-                tvStatus.text = "🔄 تم فتح (مجموعاتك)، جاري بدء السحب التلقائي..."
-                isScraping = true
-                handler.postDelayed({ runScrollAndExtractStep() }, 3000L)
-            } else {
-                tvStatus.text = "🔄 جاري فحص الكروبات... (أو افتح مجموعاتك واضغط ▶️ سحب)"
-                isScraping = true
-                handler.postDelayed({ runScrollAndExtractStep() }, 2000L)
-            }
-        }
+        noNewCount = 0
+        isScraping = true
+        btnStartScroll.text = "⏸ إيقاف"
+        tvStatus.text = "🔄 جاري التمرير التلقائي وسحب الكروبات..."
+        handler.removeCallbacksAndMessages(null)
+        runScrollAndExtractStep()
     }
 
     private fun runScrollAndExtractStep() {
@@ -148,42 +128,68 @@ class GroupScraperActivity : AppCompatActivity() {
 
         val jsExtractAndScroll = """
             (function() {
-                var badParts = ['joins', 'feed', 'discover', 'create', 'search', 'notifications', 'category', 'posts', 'permalink', 'members', 'events', 'files', 'media'];
+                var badSlugs = [
+                    'joins', 'feed', 'discover', 'create', 'search', 'notifications',
+                    'category', 'posts', 'permalink', 'members', 'events', 'files', 'media'
+                ];
+                var exactBadNames = [
+                    'عرض المجموعة', 'view group', 'عرض الكل', 'see all',
+                    'انضمام', 'join', 'مجموعاتك', 'your groups',
+                    'المجموعات', 'groups', 'اكتشف', 'discover', 'إنشاء مجموعة جديدة',
+                    'create new group', 'آخر الأخبار', 'your feed'
+                ];
                 var noisePatterns = [
                     /^آخر نشاط/i, /^نشط/i, /^منذ /i, /^قبل /i, /منشور جديد/i, /منشورات جديدة/i,
-                    /^Last active/i, /^Active /i, /new post/i, /member/i, /^Visited/i, /^تمت الزيارة/i,
-                    /^مجموعة عامة/i, /^مجموعة خاصة/i, /^Public group/i, /^Private group/i
+                    /^last active/i, /^active /i, /new post/i, /member/i, /^visited/i, /^تمت الزيارة/i,
+                    /^مجموعة عامة/i, /^مجموعة خاصة/i, /^public group/i, /^private group/i,
+                    /^\d+\s*\+?$/
                 ];
+
                 var out = [];
+                var seen = {};
                 var links = document.querySelectorAll("a[href*='/groups/']");
                 for (var i = 0; i < links.length; i++) {
                     var href = links[i].getAttribute('href') || '';
                     var m = href.match(/\/groups\/([^\/\?&#]+)/);
                     if (!m || !m[1]) continue;
-                    var slug = m[1].toLowerCase();
-                    if (badParts.indexOf(slug) !== -1) continue;
-                    if (href.indexOf('/permalink/') !== -1 || href.indexOf('/posts/') !== -1) continue;
+                    var slug = m[1];
+                    var slugLower = slug.toLowerCase();
+                    if (badSlugs.indexOf(slugLower) !== -1) continue;
+                    if (href.indexOf('/permalink/') !== -1 || href.indexOf('/posts/') !== -1 || href.indexOf('/user/') !== -1) continue;
 
                     var rawText = (links[i].innerText || links[i].getAttribute('aria-label') || '').trim();
                     if (!rawText) continue;
-                    var lines = rawText.split('\n').map(function(s){ return s.trim(); }).filter(function(s){ return s.length >= 2; });
+
+                    var lines = rawText.split('\n')
+                        .map(function(s){ return s.trim(); })
+                        .filter(function(s){ return s.length >= 2; });
+
                     var cleanName = '';
                     for (var j = 0; j < lines.length; j++) {
                         var line = lines[j];
+                        var lowerLine = line.toLowerCase();
+                        if (exactBadNames.indexOf(lowerLine) !== -1) continue;
                         var isNoise = false;
                         for (var k = 0; k < noisePatterns.length; k++) {
                             if (noisePatterns[k].test(line)) { isNoise = true; break; }
                         }
-                        if (!isNoise && line !== 'عرض الكل' && line !== 'See all' && line !== 'انضمام' && line !== 'Join' && line !== 'مجموعاتك' && line !== 'Your groups') {
+                        if (!isNoise) {
                             cleanName = line;
                             break;
                         }
                     }
-                    if (cleanName.length >= 2) {
-                        out.push({url: 'https://m.facebook.com/groups/' + m[1], name: cleanName});
+
+                    if (cleanName.length >= 2 && !seen[slugLower]) {
+                        seen[slugLower] = true;
+                        out.push({
+                            url: 'https://m.facebook.com/groups/' + slug,
+                            name: cleanName
+                        });
                     }
                 }
-                window.scrollBy(0, 1200);
+
+                // تمرير الصفحة للأسفل لجلب بقية المجموعات
+                window.scrollBy(0, 1400);
                 return JSON.stringify(out);
             })();
         """.trimIndent()
@@ -217,13 +223,13 @@ class GroupScraperActivity : AppCompatActivity() {
             }
 
             if (noNewCount >= 4) {
-                if (afterSize > 0) {
-                    tvStatus.text = "✅ انتهت القائمة، جاري حفظ $afterSize كروب..."
-                    saveAndExit()
+                // التوقف عند نهاية القائمة بدون إغلاق المتصفح أبداً
+                isScraping = false
+                btnStartScroll.text = "▶️ سحب"
+                tvStatus.text = if (afterSize > 0) {
+                    "✅ وصلنا لنهاية القائمة ($afterSize كروب). اضغط (✅ تم الانتهاء) للحفظ."
                 } else {
-                    // لا تغلق الشاشة عند 0 مجموعة — اترك المستخدم يفتح تبويب مجموعاتك ويضغط سحب
-                    isScraping = false
-                    tvStatus.text = "👆 افتح تبويب (مجموعاتك) في الصفحة ثم اضغط (▶️ سحب)"
+                    "👆 مرّر بيدك لقائمة مجموعاتك ثم اضغط (▶️ سحب)"
                 }
             } else {
                 tvStatus.text = "🔄 جاري التمرير التلقائي وسحب الكروبات... ($afterSize)"
@@ -235,6 +241,7 @@ class GroupScraperActivity : AppCompatActivity() {
     private fun saveAndExit() {
         if (finished) return
         finished = true
+        isScraping = false
         handler.removeCallbacksAndMessages(null)
         var added = 0
         for ((url, name) in collectedGroups) {
@@ -242,7 +249,7 @@ class GroupScraperActivity : AppCompatActivity() {
         }
         Toast.makeText(
             this,
-            "✅ تم حفظ $added كروب جديد (إجمالي المكتشف: ${collectedGroups.size})",
+            "✅ تم حفظ $added كروب جديد (إجمالي المسحوب بدون تكرار: ${collectedGroups.size})",
             Toast.LENGTH_LONG
         ).show()
         finish()
@@ -250,6 +257,7 @@ class GroupScraperActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         finished = true
+        isScraping = false
         handler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
