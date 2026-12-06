@@ -5,6 +5,9 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -18,13 +21,24 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Ensure Fixed Keystore Exists
+        run: |
+          if [ ! -f app/autofb.jks ]; then
+            keytool -genkey -v -keystore app/autofb.jks -alias autofb -keyalg RSA -keysize 2048 -validity 10000 -storepass autofb123456 -keypass autofb123456 -dname "CN=AutoFB, OU=App, O=AutoFB, L=Kut, ST=Wasit, C=IQ"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add app/autofb.jks
+            git commit -m "Save permanent signing keystore for seamless updates"
+            git push
+          fi
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.7'
 
-      - name: Build Debug APK
-        run: gradle assembleDebug
+      - name: Build Signed APK
+        run: gradle assembleDebug -PappVersionCode=${{ github.run_number }}
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
