@@ -12,28 +12,46 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.autofb.app.R
 import com.autofb.app.core.storage.LocalDbHelper
+import com.google.android.material.button.MaterialButton
 import org.json.JSONArray
 
 class GroupScraperActivity : AppCompatActivity() {
 
-    private var scraped = false
+    private lateinit var db: LocalDbHelper
+    private lateinit var webView: WebView
+    private lateinit var tvStatus: TextView
+    private lateinit var tvCount: TextView
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val collectedGroups = linkedMapOf<String, String>() // cleanUrl -> cleanName
+    private var accountId: Long = -1L
+    private var isScraping = false
+    private var finished = false
+    private var noNewCount = 0
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_fb_login)
+        setContentView(R.layout.activity_group_scraper)
 
-        val accId = intent.getLongExtra("account_id", -1L)
-        val db = LocalDbHelper(this)
-        val acc = db.getAccountById(accId)
+        db = LocalDbHelper(this)
+        accountId = intent.getLongExtra("account_id", -1L)
+        val acc = db.getAccountById(accountId)
         if (acc == null) {
             Toast.makeText(this, "الحساب غير موجود.", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
 
-        findViewById<TextView>(R.id.tvLoginHint).text = "⏳ جاري فتح صفحة كروبات (${acc.fbName}) وسحبها تلقائياً..."
-        val webView = findViewById<WebView>(R.id.webViewLogin)
+        tvStatus = findViewById(R.id.tvScraperStatus)
+        tvCount = findViewById(R.id.tvFoundCount)
+        webView = findViewById(R.id.webViewScraper)
+
+        findViewById<MaterialButton>(R.id.btnFinishScrape).setOnClickListener {
+            saveAndExit()
+        }
+
+        tvStatus.text = "⏳ جاري فتح كروبات (${acc.fbName}) والتمرير تلقائياً للأسفل..."
 
         val cm = CookieManager.getInstance()
         cm.removeAllCookies(null)
@@ -54,51 +72,122 @@ class GroupScraperActivity : AppCompatActivity() {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (scraped || view == null) return
-                scraped = true
-
-                Handler(Looper.getMainLooper()).postDelayed({
-                    val js = """
-                        (function() {
-                            var out = [];
-                            var seen = {};
-                            var links = document.querySelectorAll("a[href*='/groups/']");
-                            for (var i = 0; i < links.length; i++) {
-                                var href = links[i].getAttribute('href') || '';
-                                var txt = (links[i].innerText || '').trim().split('\n')[0];
-                                if (href.indexOf('/groups/') !== -1 && txt.length >= 2 && !seen[href]) {
-                                    seen[href] = true;
-                                    out.push({url: href, name: txt});
-                                }
-                            }
-                            return JSON.stringify(out);
-                        })();
-                    """.trimIndent()
-
-                    view.evaluateJavascript(js) { rawResult ->
-                        try {
-                            val cleanJson = rawResult.trim().removeSurrounding("\"")
-                                .replace("\\\"", "\"")
-                                .replace("\\\\", "\\")
-                            val arr = JSONArray(cleanJson)
-                            var added = 0
-                            for (i in 0 until arr.length()) {
-                                val obj = arr.getJSONObject(i)
-                                var u = obj.optString("url")
-                                if (u.startsWith("/")) u = "https://m.facebook.com$u"
-                                val n = obj.optString("name")
-                                if (db.addGroup(acc.id, u, n, "account")) added++
-                            }
-                            Toast.makeText(this@GroupScraperActivity, "✅ تم سحب وحفظ $added كروب جديد!", Toast.LENGTH_LONG).show()
-                        } catch (e: Exception) {
-                            Toast.makeText(this@GroupScraperActivity, "تعذر قراءة الكروبات، تأكد من تسجيل الدخول.", Toast.LENGTH_LONG).show()
-                        }
-                        finish()
-                    }
-                }, 3500)
+                if (finished || isScraping) return
+                val u = url.orEmpty().lowercase()
+                if (u.contains("login") || u.contains("checkpoint")) {
+                    tvStatus.text = "⚠️ الجلسة منتهية أو تطلب تحققاً أمنياً!"
+                    return
+                }
+                isScraping = true
+                handler.postDelayed({ runScrollAndExtractStep() }, 3500L)
             }
         }
 
-        webView.loadUrl("https://m.facebook.com/groups/?seemore")
+        webView.loadUrl("https://m.facebook.com/groups/joins/")
+    }
+
+    private fun runScrollAndExtractStep() {
+        if (finished) return
+
+        val jsExtractAndScroll = """
+            (function() {
+                var badParts = ['joins', 'feed', 'discover', 'create', 'search', 'notifications', 'category', 'posts', 'permalink', 'members', 'events', 'files', 'media'];
+                var noisePatterns = [
+                    /^آخر نشاط/i, /^نشط/i, /^منذ /i, /^قبل /i, /منشور جديد/i, /منشورات جديدة/i,
+                    /^Last active/i, /^Active /i, /new post/i, /member/i, /^Visited/i, /^تمت الزيارة/i,
+                    /^مجموعة عامة/i, /^مجموعة خاصة/i, /^Public group/i, /^Private group/i
+                ];
+                var out = [];
+                var links = document.querySelectorAll("a[href*='/groups/']");
+                for (var i = 0; i < links.length; i++) {
+                    var href = links[i].getAttribute('href') || '';
+                    var m = href.match(/\/groups\/([^\/\?&#]+)/);
+                    if (!m || !m[1]) continue;
+                    var slug = m[1].toLowerCase();
+                    if (badParts.indexOf(slug) !== -1) continue;
+                    if (href.indexOf('/permalink/') !== -1 || href.indexOf('/posts/') !== -1) continue;
+
+                    var rawText = (links[i].innerText || links[i].getAttribute('aria-label') || '').trim();
+                    if (!rawText) continue;
+                    var lines = rawText.split('\n').map(function(s){ return s.trim(); }).filter(function(s){ return s.length >= 2; });
+                    var cleanName = '';
+                    for (var j = 0; j < lines.length; j++) {
+                        var line = lines[j];
+                        var isNoise = false;
+                        for (var k = 0; k < noisePatterns.length; k++) {
+                            if (noisePatterns[k].test(line)) { isNoise = true; break; }
+                        }
+                        if (!isNoise && line !== 'عرض الكل' && line !== 'See all' && line !== 'انضمام' && line !== 'Join') {
+                            cleanName = line;
+                            break;
+                        }
+                    }
+                    if (cleanName.length >= 2) {
+                        out.push({url: 'https://m.facebook.com/groups/' + m[1], name: cleanName});
+                    }
+                }
+                window.scrollBy(0, 1200);
+                return JSON.stringify(out);
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(jsExtractAndScroll) { rawResult ->
+            if (finished) return@evaluateJavascript
+            val beforeSize = collectedGroups.size
+            try {
+                val cleanJson = rawResult.trim().removeSurrounding("\"")
+                    .replace("\\\"", "\"")
+                    .replace("\\\\", "\\")
+                val arr = JSONArray(cleanJson)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val u = LocalDbHelper.normalizeGroupUrl(obj.optString("url")) ?: continue
+                    val n = obj.optString("name").trim()
+                    if (n.length >= 2 && !collectedGroups.containsKey(u)) {
+                        collectedGroups[u] = n
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
+            val afterSize = collectedGroups.size
+            tvCount.text = "الكروبات المكتشفة: $afterSize"
+
+            if (afterSize == beforeSize) {
+                noNewCount++
+            } else {
+                noNewCount = 0
+            }
+
+            if (noNewCount >= 4) {
+                tvStatus.text = "✅ تم الوصول لنهاية القائمة، جاري الحفظ..."
+                saveAndExit()
+            } else {
+                tvStatus.text = "🔄 جاري التمرير التلقائي وسحب الكروبات... ($afterSize كروب)"
+                handler.postDelayed({ runScrollAndExtractStep() }, 2200L)
+            }
+        }
+    }
+
+    private fun saveAndExit() {
+        if (finished) return
+        finished = true
+        handler.removeCallbacksAndMessages(null)
+        var added = 0
+        for ((url, name) in collectedGroups) {
+            if (db.addGroup(accountId, url, name, "account")) added++
+        }
+        Toast.makeText(
+            this,
+            "✅ تم حفظ $added كروب جديد (إجمالي المكتشف: ${collectedGroups.size})",
+            Toast.LENGTH_LONG
+        ).show()
+        finish()
+    }
+
+    override fun onDestroy() {
+        finished = true
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
     }
 }
