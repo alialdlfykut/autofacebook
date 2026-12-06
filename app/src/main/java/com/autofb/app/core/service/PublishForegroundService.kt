@@ -6,11 +6,14 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.webkit.CookieManager
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.app.NotificationCompat
@@ -90,7 +93,7 @@ class PublishForegroundService : Service() {
                     }
                 }
 
-                val (ok, note) = publishViaHiddenWebView(acc.cookies, task.groupUrl, fullText)
+                val (ok, note) = publishViaHiddenWebView(acc.cookies, task.groupUrl, fullText, camp.mediaUri)
                 db.updateTaskResult(task.id, camp.id, ok, task.groupUrl, note)
                 if (!ok) {
                     db.logError(acc.fbName, camp.name, task.groupName, note)
@@ -119,7 +122,8 @@ class PublishForegroundService : Service() {
     private suspend fun publishViaHiddenWebView(
         cookies: String,
         groupUrl: String,
-        textToPost: String
+        textToPost: String,
+        mediaUriStr: String
     ): Pair<Boolean, String> = suspendCancellableCoroutine { cont ->
         mainHandler.post {
             try {
@@ -137,7 +141,28 @@ class PublishForegroundService : Service() {
                 webView.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
+                    allowFileAccess = true
+                    allowContentAccess = true
                     userAgentString = "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+                }
+
+                // تمرير الصورة أو الفيديو أو الملف تلقائياً عند فتح نافذة الاختيار داخل فيسبوك
+                webView.webChromeClient = object : WebChromeClient() {
+                    override fun onShowFileChooser(
+                        webView: WebView?,
+                        filePathCallback: ValueCallback<Array<Uri>>?,
+                        fileChooserParams: FileChooserParams?
+                    ): Boolean {
+                        if (mediaUriStr.isNotEmpty()) {
+                            try {
+                                filePathCallback?.onReceiveValue(arrayOf(Uri.parse(mediaUriStr)))
+                                return true
+                            } catch (_: Exception) {
+                            }
+                        }
+                        filePathCallback?.onReceiveValue(null)
+                        return true
+                    }
                 }
 
                 var finished = false
@@ -148,8 +173,8 @@ class PublishForegroundService : Service() {
                     if (cont.isActive) cont.resume(Pair(ok, msg)) {}
                 }
 
-                // مهلة أمان 45 ثانية لكل كروب
-                mainHandler.postDelayed({ finishOnce(false, "انتهت مهلة تحميل صفحة الكروب") }, 45_000L)
+                val timeoutMs = if (mediaUriStr.isNotEmpty()) 75_000L else 45_000L
+                mainHandler.postDelayed({ finishOnce(false, "انتهت مهلة تحميل صفحة الكروب أو رفع المرفق") }, timeoutMs)
 
                 webView.webViewClient = object : WebViewClient() {
                     override fun onPageFinished(view: WebView?, url: String?) {
@@ -187,17 +212,35 @@ class PublishForegroundService : Service() {
                                     return@evaluateJavascript
                                 }
                                 mainHandler.postDelayed({
+                                    val hasMedia = mediaUriStr.isNotEmpty()
+                                    val waitBeforePostMs = if (hasMedia) 8000 else 1500
                                     val jsFillAndPost = """
                                         (function() {
                                             var box = document.querySelector("textarea, div[role='textbox']");
-                                            if (!box) return 'NO_BOX';
-                                            box.focus();
-                                            if (box.tagName === 'TEXTAREA') {
-                                                box.value = '$escapedText';
-                                                box.dispatchEvent(new Event('input', { bubbles: true }));
-                                            } else {
-                                                box.innerText = '$escapedText';
-                                                box.dispatchEvent(new InputEvent('input', { bubbles: true }));
+                                            if (box && '$escapedText'.length > 0) {
+                                                box.focus();
+                                                if (box.tagName === 'TEXTAREA') {
+                                                    box.value = '$escapedText';
+                                                    box.dispatchEvent(new Event('input', { bubbles: true }));
+                                                } else {
+                                                    box.innerText = '$escapedText';
+                                                    box.dispatchEvent(new InputEvent('input', { bubbles: true }));
+                                                }
+                                            }
+                                            if (${hasMedia}) {
+                                                var fileInp = document.querySelector("input[type='file']");
+                                                if (fileInp) {
+                                                    fileInp.click();
+                                                } else {
+                                                    var mediaBtns = document.querySelectorAll("div[role='button'], button");
+                                                    for (var m = 0; m < mediaBtns.length; m++) {
+                                                        var mt = (mediaBtns[m].innerText || mediaBtns[m].getAttribute('aria-label') || '').trim();
+                                                        if (mt.indexOf('صورة') !== -1 || mt.indexOf('Photo') !== -1 || mt.indexOf('فيديو') !== -1) {
+                                                            mediaBtns[m].click();
+                                                            break;
+                                                        }
+                                                    }
+                                                }
                                             }
                                             setTimeout(function() {
                                                 var postBtns = document.querySelectorAll("button, div[role='button']");
@@ -208,7 +251,7 @@ class PublishForegroundService : Service() {
                                                         break;
                                                     }
                                                 }
-                                            }, 1500);
+                                            }, $waitBeforePostMs);
                                             return 'POSTING';
                                         })();
                                     """.trimIndent()
@@ -217,9 +260,10 @@ class PublishForegroundService : Service() {
                                         if (!r2.contains("POSTING")) {
                                             finishOnce(false, "تعذر العثور على مربع كتابة المنشور")
                                         } else {
+                                            val finalWait = if (hasMedia) 14_000L else 5_000L
                                             mainHandler.postDelayed({
                                                 finishOnce(true, "تم إرسال المنشور بنجاح")
-                                            }, 5000L)
+                                            }, finalWait)
                                         }
                                     }
                                 }, 2500L)
