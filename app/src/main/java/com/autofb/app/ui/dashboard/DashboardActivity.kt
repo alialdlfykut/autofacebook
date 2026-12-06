@@ -1,12 +1,8 @@
 package com.autofb.app.ui.dashboard
 
-import android.annotation.SuppressLint
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
-import android.provider.Settings
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.autofb.app.R
 import com.autofb.app.core.storage.SessionManager
@@ -15,17 +11,18 @@ import com.autofb.app.features.accounts.AccountsActivity
 import com.autofb.app.features.campaigns.CampaignsActivity
 import com.autofb.app.features.groups.GroupsActivity
 import com.autofb.app.features.publish.PublishActivity
+import com.autofb.app.features.settings.SettingsActivity
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 
 class DashboardActivity : AppCompatActivity() {
-    @SuppressLint("BatteryLife")
     override fun onCreate(savedInstanceState: Bundle?) {
+        SettingsActivity.applySavedTheme(this)
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_dashboard)
 
         // فحص التحديثات التلقائي من السيرفر
-        AppUpdater.checkForUpdate(this)
+        AppUpdater.checkForUpdate(this, manual = false)
 
         val session = SessionManager(this)
         val tvWelcome = findViewById<TextView>(R.id.tvWelcome)
@@ -48,14 +45,12 @@ class DashboardActivity : AppCompatActivity() {
         findViewById<MaterialCardView>(R.id.cardCampaigns).setOnClickListener {
             startActivity(Intent(this, CampaignsActivity::class.java))
         }
-        findViewById<MaterialButton>(R.id.btnBatteryOptimize).setOnClickListener {
-            try {
-                val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:$packageName")
-                }
-                startActivity(i)
-            } catch (e: Exception) {
-                Toast.makeText(this, "يمكنك تفعيل الاستثناء من إعدادات البطارية في الموبايل.", Toast.LENGTH_LONG).show()
+
+        // تحويل الزر السفلي لفتح شاشة الإعدادات الشاملة (اللغة، الليلي/النهاري، التحديث، البطارية)
+        findViewById<MaterialButton>(R.id.btnBatteryOptimize).apply {
+            text = "⚙️ الإعدادات والتحديثات"
+            setOnClickListener {
+                startActivity(Intent(this@DashboardActivity, SettingsActivity::class.java))
             }
         }
     }
