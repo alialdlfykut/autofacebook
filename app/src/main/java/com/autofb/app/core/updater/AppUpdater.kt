@@ -23,7 +23,10 @@ object AppUpdater {
 
     private const val CONFIG_URL = "https://alialdlfy1-arabic-books.hf.space/api/config"
 
-    fun checkForUpdate(activity: Activity) {
+    fun checkForUpdate(activity: Activity, manual: Boolean = false) {
+        if (manual) {
+            Toast.makeText(activity, "⏳ جاري فحص التحديثات...", Toast.LENGTH_SHORT).show()
+        }
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val conn = (URL(CONFIG_URL).openConnection() as HttpURLConnection).apply {
@@ -31,7 +34,12 @@ object AppUpdater {
                     connectTimeout = 8000
                     readTimeout = 8000
                 }
-                if (conn.responseCode != 200) return@launch
+                if (conn.responseCode != 200) {
+                    if (manual) withContext(Dispatchers.Main) {
+                        Toast.makeText(activity, "تعذر الاتصال بسيرفر التحديثات.", Toast.LENGTH_SHORT).show()
+                    }
+                    return@launch
+                }
                 val body = conn.inputStream.bufferedReader().readText()
                 val json = JSONObject(body)
                 if (!json.optBoolean("ok", false)) return@launch
@@ -39,23 +47,31 @@ object AppUpdater {
                 val latestVer = json.optString("latest_version", "").trim()
                 val minVer = json.optString("min_version", "").trim()
                 val downloadUrl = json.optString("download_url", "").trim()
-                if (latestVer.isEmpty() || downloadUrl.isEmpty()) return@launch
 
                 val currentVer = try {
                     activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "1.0.0"
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     "1.0.0"
                 }
 
-                if (compareVersions(latestVer, currentVer) > 0) {
+                if (latestVer.isNotEmpty() && downloadUrl.isNotEmpty() && compareVersions(latestVer, currentVer) > 0) {
                     val isForced = minVer.isNotEmpty() && compareVersions(minVer, currentVer) > 0
                     withContext(Dispatchers.Main) {
                         if (!activity.isFinishing) {
                             showUpdateDialog(activity, currentVer, latestVer, downloadUrl, isForced)
                         }
                     }
+                } else if (manual) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(activity, "✅ تطبيقك محدّث لآخر إصدار ($currentVer).", Toast.LENGTH_LONG).show()
+                    }
                 }
             } catch (_: Exception) {
+                if (manual) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(activity, "فشل فحص التحديثات، تحقق من الإنترنت.", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         }
     }
