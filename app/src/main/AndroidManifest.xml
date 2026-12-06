@@ -19,12 +19,11 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".ui.activation.ActivationActivity"
-            android:exported="false" />
-
-        <activity
-            android:name=".ui.dashboard.DashboardActivity"
-            android:exported="false" />
+        <activity android:name=".ui.activation.ActivationActivity" android:exported="false" />
+        <activity android:name=".ui.dashboard.DashboardActivity" android:exported="false" />
+        <activity android:name=".features.accounts.AccountsActivity" android:exported="false" />
+        <activity android:name=".features.accounts.FbLoginActivity" android:exported="false" />
+        <activity android:name=".features.groups.GroupsActivity" android:exported="false" />
+        <activity android:name=".features.groups.GroupScraperActivity" android:exported="false" />
     </application>
 </manifest>
