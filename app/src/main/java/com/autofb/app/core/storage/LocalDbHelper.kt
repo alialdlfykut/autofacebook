@@ -46,6 +46,15 @@ data class CampaignTaskItem(
     val groupName: String
 )
 
+data class CampaignTaskDetail(
+    val id: Long,
+    val groupUrl: String,
+    val groupName: String,
+    val status: String,
+    val postUrl: String,
+    val note: String
+)
+
 class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, "autofb_local.db", null, 1) {
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -312,6 +321,54 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, "autofb_local.
             }
         }
         return null
+    }
+
+    fun getTasksForCampaign(campaignId: Long): List<CampaignTaskDetail> {
+        val list = mutableListOf<CampaignTaskDetail>()
+        readableDatabase.rawQuery(
+            "SELECT * FROM campaign_tasks WHERE campaign_id = ? ORDER BY id ASC",
+            arrayOf(campaignId.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    CampaignTaskDetail(
+                        c.getLong(c.getColumnIndexOrThrow("id")),
+                        c.getString(c.getColumnIndexOrThrow("group_url")),
+                        c.getString(c.getColumnIndexOrThrow("group_name")),
+                        c.getString(c.getColumnIndexOrThrow("status")),
+                        c.getString(c.getColumnIndexOrThrow("post_url")) ?: "",
+                        c.getString(c.getColumnIndexOrThrow("note")) ?: ""
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun retryFailedTasks(campaignId: Long): Int {
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("status", "pending")
+            put("note", "")
+        }
+        val updated = db.update(
+            "campaign_tasks",
+            cv,
+            "campaign_id = ? AND status = 'failed'",
+            arrayOf(campaignId.toString())
+        )
+        if (updated > 0) {
+            db.execSQL(
+                "UPDATE campaigns SET failed_count = MAX(0, failed_count - ?), status = 'running' WHERE id = ?",
+                arrayOf(updated, campaignId)
+            )
+        }
+        return updated
+    }
+
+    fun deleteCampaign(campaignId: Long) {
+        writableDatabase.delete("campaign_tasks", "campaign_id = ?", arrayOf(campaignId.toString()))
+        writableDatabase.delete("campaigns", "id = ?", arrayOf(campaignId.toString()))
     }
 
     fun getNextPendingTask(): CampaignTaskItem? {
