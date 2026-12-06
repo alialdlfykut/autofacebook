@@ -3,6 +3,8 @@ package com.autofb.app.features.campaigns
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -19,6 +21,13 @@ class CampaignsActivity : AppCompatActivity() {
 
     private lateinit var db: LocalDbHelper
     private lateinit var container: LinearLayout
+    private val handler = Handler(Looper.getMainLooper())
+    private val refreshRunnable = object : Runnable {
+        override fun run() {
+            renderCampaigns()
+            handler.postDelayed(this, 5000L)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -41,6 +50,12 @@ class CampaignsActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         renderCampaigns()
+        handler.postDelayed(refreshRunnable, 5000L)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        handler.removeCallbacks(refreshRunnable)
     }
 
     private fun renderCampaigns() {
@@ -67,6 +82,11 @@ class CampaignsActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = 20 }
+                setOnClickListener {
+                    startActivity(Intent(this@CampaignsActivity, CampaignDetailsActivity::class.java).apply {
+                        putExtra("campaign_id", c.id)
+                    })
+                }
             }
 
             val box = LinearLayout(this).apply {
@@ -95,9 +115,24 @@ class CampaignsActivity : AppCompatActivity() {
             }
 
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+            val btnDetails = MaterialButton(this).apply {
+                text = "📋 التفاصيل"
+                setOnClickListener {
+                    startActivity(Intent(this@CampaignsActivity, CampaignDetailsActivity::class.java).apply {
+                        putExtra("campaign_id", c.id)
+                    })
+                }
+            }
+            row.addView(btnDetails)
+
             if (c.status == "running") {
                 val btnPause = MaterialButton(this).apply {
-                    text = "⏸ إيقاف مؤقت"
+                    text = "⏸ إيقاف"
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginStart = 12 }
                     setOnClickListener {
                         db.updateCampaignStatus(c.id, "paused")
                         renderCampaigns()
@@ -107,6 +142,10 @@ class CampaignsActivity : AppCompatActivity() {
             } else if (c.status == "paused") {
                 val btnResume = MaterialButton(this).apply {
                     text = "▶️ استئناف"
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginStart = 12 }
                     setOnClickListener {
                         db.updateCampaignStatus(c.id, "running")
                         val svc = Intent(this@CampaignsActivity, PublishForegroundService::class.java)
@@ -116,6 +155,19 @@ class CampaignsActivity : AppCompatActivity() {
                 }
                 row.addView(btnResume)
             }
+
+            val btnDelete = MaterialButton(this).apply {
+                text = "🗑"
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = 12 }
+                setOnClickListener {
+                    db.deleteCampaign(c.id)
+                    renderCampaigns()
+                }
+            }
+            row.addView(btnDelete)
 
             box.addView(tvTitle)
             box.addView(tvStats)
