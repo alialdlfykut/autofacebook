@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val dynamicVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 1
+
 android {
     namespace = "com.autofb.app"
     compileSdk = 34
@@ -11,13 +13,26 @@ android {
         applicationId = "com.autofb.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = dynamicVersionCode
+        versionName = "1.0.$dynamicVersionCode"
+    }
+
+    signingConfigs {
+        create("permanent") {
+            storeFile = file("autofb.jks")
+            storePassword = "autofb123456"
+            keyAlias = "autofb"
+            keyPassword = "autofb123456"
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("permanent")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("permanent")
         }
     }
 
