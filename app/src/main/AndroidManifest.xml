@@ -42,6 +42,8 @@
         <activity android:name=".features.groups.GroupScraperActivity" android:exported="false" />
         <activity android:name=".features.publish.PublishActivity" android:exported="false" />
         <activity android:name=".features.campaigns.CampaignsActivity" android:exported="false" />
+        <activity android:name=".features.campaigns.CampaignDetailsActivity" android:exported="false" />
+        <activity android:name=".features.settings.SettingsActivity" android:exported="false" />
 
         <service
             android:name=".core.service.PublishForegroundService"
