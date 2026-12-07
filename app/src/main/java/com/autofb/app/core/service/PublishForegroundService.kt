@@ -20,6 +20,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.app.NotificationCompat
+import androidx.core.content.FileProvider
 import com.autofb.app.core.storage.CampaignItem
 import com.autofb.app.core.storage.CampaignTaskItem
 import com.autofb.app.core.storage.FbAccount
@@ -149,7 +150,6 @@ class PublishForegroundService : Service() {
                     continue
                 }
 
-                // جلب الحساب المعيّن، أو التبديل التلقائي لحساب سليم إذا انتهت جلسة الحساب
                 var account = db.getAccountById(task.assignedAccountId)
                 if (account == null || account.cookies.isBlank() || account.status != "active") {
                     account = db.getAllAccounts().firstOrNull { it.status == "active" && it.cookies.isNotBlank() }
@@ -174,7 +174,6 @@ class PublishForegroundService : Service() {
 
                 val result = executeDesktopPublishOnMainThread(account, campaign, task)
 
-                // إذا انتهت الجلسة، نعلم الحساب كمنتهي حتى تتخطاه المهام القادمة تلقائياً
                 if (!result.ok && (result.note.contains("انتهت جلسة") || result.note.contains("Checkpoint"))) {
                     db.markAccountExpired(account.id, result.note)
                 }
@@ -192,7 +191,6 @@ class PublishForegroundService : Service() {
 
                 if (db.getNextPendingTask() == null || isPausedState) continue
 
-                // الفواصل الزمنية بالدقيقة دائماً (عشوائية بين الحد الأدنى والأقصى)
                 if (campaign.cooldownEvery > 0 && completedInSession % campaign.cooldownEvery == 0) {
                     val coolMins = campaign.cooldownMinutes.coerceAtLeast(1)
                     refreshCampaignNotification(campaign.id, "⏳ استراحة أمان لمدة $coolMins دقيقة...")
@@ -222,6 +220,11 @@ class PublishForegroundService : Service() {
     }
 
     private data class PublishOutcome(val ok: Boolean, val postUrl: String, val note: String)
+
+    private fun generateRandomAntiSpamCode(length: Int = 22): String {
+        val chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        return (1..length).map { chars[Random.nextInt(chars.length)] }.joinToString("")
+    }
 
     private fun resolvePostContent(campaign: CampaignItem, task: CampaignTaskItem): Triple<String, String, List<String>> {
         if (campaign.postsJson.isNotBlank()) {
@@ -254,7 +257,6 @@ class PublishForegroundService : Service() {
         try {
             destroyHiddenWebView()
 
-            // عزل كامل للكوكيز عند كل عملية نشر
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)
             cm.removeAllCookies(null)
@@ -275,34 +277,46 @@ class PublishForegroundService : Service() {
 
             val (rawText, rawLink, mediaRawList) = resolvePostContent(campaign, task)
 
-            // دمج اسم المجموعة والعبارة الترحيبية عند النشر فقط + مضاد السبام
-            val fullText = buildString {
-                if (campaign.addGroupName) {
-                    val header = if (campaign.groupPrefix.isNotBlank()) {
-                        "${campaign.groupPrefix.trim()} ${task.groupName}"
-                    } else {
-                        task.groupName
-                    }
-                    append(header)
-                    if (rawText.isNotBlank() || rawLink.isNotBlank()) append("\n\n")
+            // ترتيب المنشور بأسطر منفصلة تماماً:
+            // السطر 1: العبارة + (اسم المجموعة)
+            // السطر 2: نص المنشور + الرابط
+            // السطر 3: سطر عشوائي (22 حرفاً ورقماً) متغير في كل منشور
+            val lines = mutableListOf<String>()
+            if (campaign.addGroupName) {
+                val header = if (campaign.groupPrefix.isNotBlank()) {
+                    "${campaign.groupPrefix.trim()} (${task.groupName.trim()})"
+                } else {
+                    "(${task.groupName.trim()})"
                 }
-                if (rawText.isNotBlank()) append(rawText.trim())
-                if (rawLink.isNotBlank()) {
-                    if (isNotEmpty()) append("\n\n")
-                    append(rawLink.trim())
-                }
-                if (campaign.antiSpam && isNotEmpty()) {
-                    append("\n\n• #${Random.nextInt(1000, 9999)}")
-                }
+                lines.add(header)
             }
+            if (rawText.isNotBlank()) {
+                lines.add(rawText.trim())
+            }
+            if (rawLink.isNotBlank()) {
+                lines.add(rawLink.trim())
+            }
+            if (campaign.antiSpam) {
+                lines.add(generateRandomAntiSpamCode(22))
+            }
+            val fullText = lines.joinToString("\n")
 
-            // تحويل مسارات الملفات المحلية أو content:// إلى Uri آمن
+            // تجهيز روابط الصور/الفيديو عبر FileProvider لضمان قبولها في WebView
             val mediaUris: Array<Uri> = mediaRawList.mapNotNull { path ->
                 val clean = path.trim()
                 val localFile = File(clean)
                 when {
-                    localFile.exists() -> Uri.fromFile(localFile)
-                    clean.startsWith("content://") || clean.startsWith("file://") -> runCatching { Uri.parse(clean) }.getOrNull()
+                    localFile.exists() -> {
+                        runCatching {
+                            FileProvider.getUriForFile(
+                                this@PublishForegroundService,
+                                "${packageName}.fileprovider",
+                                localFile
+                            )
+                        }.getOrElse { Uri.fromFile(localFile) }
+                    }
+                    clean.startsWith("content://") || clean.startsWith("file://") ->
+                        runCatching { Uri.parse(clean) }.getOrNull()
                     else -> null
                 }
             }.toTypedArray()
@@ -382,7 +396,6 @@ class PublishForegroundService : Service() {
 
             webView.loadUrl(desktopUrl)
 
-            // مهلة أطول للفيديو (5 دقائق) حتى يكتمل الرفع بالكامل قبل النشر
             val timeoutMs = if (hasVideo) 300_000L else 120_000L
             withTimeoutOrNull(timeoutMs) {
                 deferred.await()
@@ -445,6 +458,36 @@ class PublishForegroundService : Service() {
                 return null;
             }
 
+            // إدخال النص مع الحفاظ الكامل على فواصل الأسطر في محرر فيسبوك
+            function insertFormattedText(editor, text) {
+                editor.focus();
+                try {
+                    const dt = new DataTransfer();
+                    dt.setData('text/plain', text);
+                    const pasteEvent = new ClipboardEvent('paste', {
+                        clipboardData: dt,
+                        bubbles: true,
+                        cancelable: true
+                    });
+                    editor.dispatchEvent(pasteEvent);
+                    if ((editor.innerText || '').trim().length > 0) return;
+                } catch(e) {}
+
+                // بديل سطر بسطر في حال لم يستجب حدث اللصق
+                const lines = text.split('\n');
+                lines.forEach((line, idx) => {
+                    try {
+                        if (line.length > 0) {
+                            document.execCommand('insertText', false, line);
+                        }
+                        if (idx < lines.length - 1) {
+                            document.execCommand('insertParagraph', false, null);
+                        }
+                    } catch(e) {}
+                });
+                editor.dispatchEvent(new InputEvent('input', { bubbles: true }));
+            }
+
             function findPostSubmitButton() {
                 const scope = document.querySelector('[role="dialog"]') || document;
                 const btns = Array.from(scope.querySelectorAll('[role="button"], button'));
@@ -461,6 +504,18 @@ class PublishForegroundService : Service() {
                     }
                 }
                 return null;
+            }
+
+            function isMediaPreviewAttached() {
+                const scope = document.querySelector('[role="dialog"]') || document;
+                const imgs = Array.from(scope.querySelectorAll('img')).filter(img => {
+                    const src = img.src || '';
+                    return (src.startsWith('blob:') || src.startsWith('data:image') || src.includes('scontent')) && img.width > 60;
+                });
+                if (imgs.length > 0) return true;
+                const vids = Array.from(scope.querySelectorAll('video'));
+                if (vids.length > 0) return true;
+                return false;
             }
 
             function isMediaStillUploading() {
@@ -504,21 +559,31 @@ class PublishForegroundService : Service() {
                 return false;
             }
 
+            function findDialogMediaInput() {
+                const dialog = document.querySelector('[role="dialog"]') || document;
+                const inputs = Array.from(dialog.querySelectorAll('input[type="file"]'));
+                const mediaInput = inputs.find(i => {
+                    const acc = (i.getAttribute('accept') || '').toLowerCase();
+                    return acc.includes('image') || acc.includes('video');
+                });
+                return mediaInput || inputs[inputs.length - 1] || null;
+            }
+
             function triggerMediaInput() {
-                const scope = document.querySelector('[role="dialog"]') || document;
-                const fileInputs = Array.from(scope.querySelectorAll('input[type="file"]'));
-                if (fileInputs.length > 0) {
-                    fileInputs[fileInputs.length - 1].click();
+                const dialog = document.querySelector('[role="dialog"]') || document;
+                const existing = findDialogMediaInput();
+                if (existing) {
+                    existing.click();
                     return true;
                 }
-                const mediaBtns = Array.from(scope.querySelectorAll('[role="button"]'));
+                const mediaBtns = Array.from(dialog.querySelectorAll('[role="button"]'));
                 for (const b of mediaBtns) {
                     const label = (b.getAttribute('aria-label') || b.innerText || '').trim();
                     if (label.includes('صورة/فيديو') || label.includes('Photo/video') || label.includes('صورة')) {
                         b.click();
                         setTimeout(() => {
-                            const fis = Array.from((document.querySelector('[role="dialog"]') || document).querySelectorAll('input[type="file"]'));
-                            if (fis.length > 0) fis[fis.length - 1].click();
+                            const fi = findDialogMediaInput();
+                            if (fi) fi.click();
                         }, 1500);
                         return true;
                     }
@@ -585,34 +650,37 @@ class PublishForegroundService : Service() {
 
                 setTimeout(() => {
                     if (POST_TEXT) {
-                        editor.focus();
-                        try {
-                            document.execCommand('selectAll', false, null);
-                            document.execCommand('insertText', false, POST_TEXT);
-                        } catch(e) {
-                            editor.innerText = POST_TEXT;
-                        }
-                        editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: POST_TEXT }));
+                        insertFormattedText(editor, POST_TEXT);
                     }
 
                     if (HAS_MEDIA) {
-                        triggerMediaInput();
+                        setTimeout(() => { triggerMediaInput(); }, 800);
                     }
 
-                    const initialWait = HAS_VIDEO ? 8000 : (HAS_MEDIA ? 6000 : 3000);
-                    const maxUploadChecks = HAS_VIDEO ? 160 : 35;
+                    const initialWait = HAS_VIDEO ? 8000 : (HAS_MEDIA ? 5000 : 2500);
+                    const maxUploadChecks = HAS_VIDEO ? 160 : 30;
+                    let mediaRetried = false;
 
                     setTimeout(() => {
                         let clickAttempts = 0;
                         const clickTimer = setInterval(() => {
                             clickAttempts++;
-                            // لا نضغط زر النشر نهائياً طالما الفيديو أو الصورة قيد الرفع
-                            if (HAS_MEDIA && isMediaStillUploading()) {
-                                if (clickAttempts > maxUploadChecks) {
-                                    clearInterval(clickTimer);
-                                    finish(false, "", "انتهت مهلة رفع الفيديو/الصورة قبل اكتماله");
+
+                            if (HAS_MEDIA) {
+                                if (isMediaStillUploading()) {
+                                    if (clickAttempts > maxUploadChecks) {
+                                        clearInterval(clickTimer);
+                                        finish(false, "", "انتهت مهلة رفع الفيديو/الصورة قبل اكتماله");
+                                    }
+                                    return;
                                 }
-                                return;
+                                if (!isMediaPreviewAttached() && clickAttempts < 10) {
+                                    if (!mediaRetried && clickAttempts === 4) {
+                                        mediaRetried = true;
+                                        triggerMediaInput();
+                                    }
+                                    return;
+                                }
                             }
 
                             const found = findPostSubmitButton();
