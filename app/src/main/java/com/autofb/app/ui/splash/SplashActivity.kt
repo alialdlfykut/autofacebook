@@ -1,9 +1,14 @@
 package com.autofb.app.ui.splash
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
@@ -15,59 +20,78 @@ import com.autofb.app.ui.dashboard.DashboardActivity
 import kotlinx.coroutines.launch
 
 class SplashActivity : AppCompatActivity() {
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_splash)
 
-        val session = SessionManager(this)
-        val tvStatus = findViewById<TextView>(R.id.tvSplashStatus)
+        try {
+            setContentView(R.layout.activity_splash)
+        } catch (t: Throwable) {
+            showCrashDetails("خطأ أثناء رسم واجهة البداية (setContentView)", t)
+            return
+        }
 
-        lifecycleScope.launch {
-            val cfg = ApiClient.fetchConfig()
-            if (cfg.optBoolean("ok", false)) {
-                val contact = cfg.optString("admin_contact", "")
-                if (contact.isNotEmpty()) session.saveAdminContact(contact)
+        try {
+            val session = SessionManager(this)
+            val tvStatus = findViewById<TextView?>(R.id.tvSplashStatus)
 
-                val minVer = cfg.optString("min_version", "1.0.0")
-                val dlUrl = cfg.optString("download_url", "")
-                if (minVer != "1.0.0" && dlUrl.isNotEmpty()) {
-                    showForceUpdateDialog(dlUrl)
-                    return@launch
+            lifecycleScope.launch {
+                try {
+                    val cfg = ApiClient.fetchConfig()
+                    if (cfg.optBoolean("ok", false)) {
+                        val contact = cfg.optString("admin_contact", "")
+                        if (contact.isNotEmpty()) session.saveAdminContact(contact)
+
+                        val minVer = cfg.optString("min_version", "1.0.0")
+                        val dlUrl = cfg.optString("download_url", "")
+                        if (minVer != "1.0.0" && dlUrl.isNotEmpty()) {
+                            showForceUpdateDialog(dlUrl)
+                            return@launch
+                        }
+                    }
+
+                    val savedCode = session.getCode()
+                    if (savedCode.isEmpty()) {
+                        goToActivation("")
+                        return@launch
+                    }
+
+                    tvStatus?.text = "جاري تأكيد صلاحية الجهاز..."
+                    val res = ApiClient.verifySession(savedCode, session.getDeviceId())
+                    if (res.optBoolean("ok", false)) {
+                        session.saveSession(
+                            code = savedCode,
+                            customerName = res.optString("customer_name", session.getCustomerName()),
+                            maxAccounts = res.optInt("max_accounts", session.getMaxAccounts()),
+                            expiresAt = res.optString("expires_at", session.getExpiresAt()),
+                            permissionsJson = res.optJSONObject("permissions")?.toString() ?: "{}"
+                        )
+                        startActivity(Intent(this@SplashActivity, DashboardActivity::class.java))
+                        finish()
+                    } else {
+                        val reason = res.optString("error", "انتهت الجلسة، يرجى إعادة التفعيل.")
+                        session.clearSession()
+                        goToActivation(reason)
+                    }
+                } catch (t: Throwable) {
+                    showCrashDetails("خطأ أثناء التحقق أو الانتقال من شاشة البداية", t)
                 }
             }
-
-            val savedCode = session.getCode()
-            if (savedCode.isEmpty()) {
-                goToActivation("")
-                return@launch
-            }
-
-            tvStatus.text = "جاري تأكيد صلاحية الجهاز..."
-            val res = ApiClient.verifySession(savedCode, session.getDeviceId())
-            if (res.optBoolean("ok", false)) {
-                session.saveSession(
-                    code = savedCode,
-                    customerName = res.optString("customer_name", session.getCustomerName()),
-                    maxAccounts = res.optInt("max_accounts", session.getMaxAccounts()),
-                    expiresAt = res.optString("expires_at", session.getExpiresAt()),
-                    permissionsJson = res.optJSONObject("permissions")?.toString() ?: "{}"
-                )
-                startActivity(Intent(this@SplashActivity, DashboardActivity::class.java))
-                finish()
-            } else {
-                val reason = res.optString("error", "انتهت الجلسة، يرجى إعادة التفعيل.")
-                session.clearSession()
-                goToActivation(reason)
-            }
+        } catch (t: Throwable) {
+            showCrashDetails("خطأ أثناء تهيئة شاشة البداية", t)
         }
     }
 
     private fun goToActivation(errorMsg: String) {
-        val intent = Intent(this, ActivationActivity::class.java).apply {
-            if (errorMsg.isNotEmpty()) putExtra("error_msg", errorMsg)
+        try {
+            val intent = Intent(this, ActivationActivity::class.java).apply {
+                if (errorMsg.isNotEmpty()) putExtra("error_msg", errorMsg)
+            }
+            startActivity(intent)
+            finish()
+        } catch (t: Throwable) {
+            showCrashDetails("خطأ أثناء فتح شاشة التفعيل", t)
         }
-        startActivity(intent)
-        finish()
     }
 
     private fun showForceUpdateDialog(url: String) {
@@ -80,5 +104,34 @@ class SplashActivity : AppCompatActivity() {
                 finish()
             }
             .show()
+    }
+
+    private fun showCrashDetails(title: String, throwable: Throwable) {
+        val details = buildString {
+            appendLine(title)
+            appendLine("--------------------")
+            appendLine("${throwable::class.java.name}: ${throwable.message}")
+            throwable.cause?.let { c ->
+                appendLine("Caused by: ${c::class.java.name}: ${c.message}")
+            }
+            appendLine()
+            appendLine(throwable.stackTraceToString().take(2500))
+        }
+
+        val scroll = ScrollView(this)
+        val tv = TextView(this).apply {
+            text = details
+            textSize = 12f
+            setPadding(32, 32, 32, 32)
+            setTextIsSelectable(true)
+        }
+        scroll.addView(tv)
+        setContentView(scroll)
+
+        runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("AutoFB_Error", details))
+            Toast.makeText(this, "تم نسخ تفاصيل الخطأ تلقائياً، الصقها وأرسلها لي.", Toast.LENGTH_LONG).show()
+        }
     }
 }
