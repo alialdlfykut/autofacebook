@@ -5,22 +5,16 @@ import android.os.Bundle
 import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.autofb.app.R
 import com.autofb.app.core.storage.LocalDbHelper
-import com.autofb.app.core.storage.SessionManager
-import com.autofb.app.features.groups.GroupScraperActivity
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 
 class AccountsActivity : AppCompatActivity() {
 
     private lateinit var db: LocalDbHelper
-    private lateinit var session: SessionManager
-    private lateinit var tvLimit: TextView
     private lateinit var container: LinearLayout
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -28,17 +22,9 @@ class AccountsActivity : AppCompatActivity() {
         setContentView(R.layout.activity_accounts)
 
         db = LocalDbHelper(this)
-        session = SessionManager(this)
-        tvLimit = findViewById(R.id.tvAccLimit)
         container = findViewById(R.id.llAccountsContainer)
 
         findViewById<MaterialButton>(R.id.btnAddAccount).setOnClickListener {
-            val current = db.getAllAccounts().size
-            val max = session.getMaxAccounts()
-            if (current >= max) {
-                Toast.makeText(this, "وصلت للحد الأقصى من الحسابات المسموحة في باقتك ($max).", Toast.LENGTH_LONG).show()
-                return@setOnClickListener
-            }
             startActivity(Intent(this, FbLoginActivity::class.java))
         }
     }
@@ -49,14 +35,12 @@ class AccountsActivity : AppCompatActivity() {
     }
 
     private fun renderAccounts() {
-        val accounts = db.getAllAccounts()
-        val max = session.getMaxAccounts()
-        tvLimit.text = "الحسابات المضافة: ${accounts.size} من أصل $max مسموحة"
-
+        val list = db.getAllAccounts()
         container.removeAllViews()
-        if (accounts.isEmpty()) {
+
+        if (list.isEmpty()) {
             val empty = TextView(this).apply {
-                text = "لا توجد حسابات مضافة بعد.\nاضغط الزر بالأعلى لتسجيل الدخول مباشرة."
+                text = "لا توجد حسابات فيسبوك مضافة بعد.\nاضغط الزر أعلاه لتسجيل الدخول."
                 gravity = Gravity.CENTER
                 setPadding(0, 60, 0, 0)
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
@@ -65,78 +49,69 @@ class AccountsActivity : AppCompatActivity() {
             return
         }
 
-        for (acc in accounts) {
+        for (acc in list) {
             val card = MaterialCardView(this).apply {
-                radius = 40f
-                cardElevation = 4f
+                radius = 36f
+                cardElevation = 3f
                 setCardBackgroundColor(ContextCompat.getColor(context, R.color.card_bg))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = 24 }
+                ).apply { bottomMargin = 20 }
             }
 
-            val inner = LinearLayout(this).apply {
+            val box = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(40, 36, 40, 36)
+                setPadding(36, 30, 36, 30)
             }
 
-            val icon = if (acc.status == "active") "🟢" else "⚠️"
             val tvName = TextView(this).apply {
-                text = "$icon${acc.fbName}"
+                text = "👤 ${acc.fbName}"
                 textSize = 17f
                 setTextColor(ContextCompat.getColor(context, R.color.text_primary))
                 setTypeface(null, android.graphics.Typeface.BOLD)
             }
-            val tvUid = TextView(this).apply {
-                text = "المعرّف: ${acc.fbUid}"
+            val tvId = TextView(this).apply {
+                text = "المعرّف: ${acc.fbUid} | الحالة: 🟢 نشط"
                 textSize = 13f
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                setPadding(0, 8, 0, 20)
+                setPadding(0, 8, 0, 16)
             }
 
-            val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val actionsRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
 
-            val btnScrape = MaterialButton(this).apply {
-                text = "سحب الكروبات"
-                setBackgroundColor(ContextCompat.getColor(context, R.color.primary))
-                setTextColor(ContextCompat.getColor(context, R.color.white))
-                cornerRadius = 28
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = 16
-                }
+            val btnOpenAccount = MaterialButton(this).apply {
+                text = "🌐 فتح الحساب"
                 setOnClickListener {
-                    val i = Intent(this@AccountsActivity, GroupScraperActivity::class.java)
-                    i.putExtra("account_id", acc.id)
+                    val i = Intent(this@AccountsActivity, FbBrowserActivity::class.java).apply {
+                        putExtra("account_id", acc.id)
+                        putExtra("target_url", "https://www.facebook.com/")
+                    }
                     startActivity(i)
                 }
             }
 
             val btnDel = MaterialButton(this).apply {
-                text = "حذف"
-                setBackgroundColor(ContextCompat.getColor(context, R.color.danger))
-                setTextColor(ContextCompat.getColor(context, R.color.white))
-                cornerRadius = 28
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                text = "🗑 حذف"
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = 16 }
                 setOnClickListener {
-                    AlertDialog.Builder(this@AccountsActivity)
-                        .setTitle("حذف الحساب")
-                        .setMessage("هل تريد حذف حساب (${acc.fbName}) وكروباته المرتبطة؟")
-                        .setPositiveButton("نعم، احذف") { _, _ ->
-                            db.deleteAccount(acc.id)
-                            renderAccounts()
-                        }
-                        .setNegativeButton("إلغاء", null)
-                        .show()
+                    db.deleteAccount(acc.id)
+                    renderAccounts()
                 }
             }
 
-            btnRow.addView(btnScrape)
-            btnRow.addView(btnDel)
-            inner.addView(tvName)
-            inner.addView(tvUid)
-            inner.addView(btnRow)
-            card.addView(inner)
+            actionsRow.addView(btnOpenAccount)
+            actionsRow.addView(btnDel)
+
+            box.addView(tvName)
+            box.addView(tvId)
+            box.addView(actionsRow)
+            card.addView(box)
             container.addView(card)
         }
     }
