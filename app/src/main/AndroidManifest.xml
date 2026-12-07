@@ -12,6 +12,8 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@drawable/ic_app_logo"
+        android:roundIcon="@drawable/ic_app_logo"
         android:label="اوتو فيسبوك"
         android:supportsRtl="true"
         android:theme="@style/Theme.AutoFacebook">
@@ -28,6 +30,7 @@
 
         <activity
             android:name=".ui.splash.SplashActivity"
+            android:label="اوتو فيسبوك"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
