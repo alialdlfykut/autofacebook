@@ -312,7 +312,7 @@ class PublishActivity : AppCompatActivity() {
 
             val tvName = TextView(this).apply {
                 text = "📎 $fileName"
-                textSize = 14spToFloat()
+                textSize = 14f
                 setTextColor(ContextCompat.getColor(context, R.color.text_primary))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
@@ -335,8 +335,6 @@ class PublishActivity : AppCompatActivity() {
             llMediaList.addView(row)
         }
     }
-
-    private fun Int.spToFloat(): Float = this.toFloat()
 
     private fun setupAccountsUI() {
         val container = findViewById<LinearLayout>(R.id.llAccountsSelection)
