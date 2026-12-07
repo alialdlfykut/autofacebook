@@ -1,14 +1,23 @@
 package com.autofb.app.ui.dashboard
 
+import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.autofb.app.R
 import com.autofb.app.core.service.PublishForegroundService
+import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.core.storage.SessionManager
 import com.autofb.app.core.updater.AppUpdater
 import com.autofb.app.features.accounts.AccountsActivity
@@ -20,11 +29,21 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 
 class DashboardActivity : AppCompatActivity() {
+
+    private lateinit var db: LocalDbHelper
+    private lateinit var tvLiveSummary: TextView
+
+    private val notifPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            promptBatteryIfNeededFirstTime()
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         SettingsActivity.applySavedTheme(this)
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_dashboard)
 
+        db = LocalDbHelper(this)
         AppUpdater.checkForUpdate(this, manual = false)
 
         val session = SessionManager(this)
@@ -34,7 +53,7 @@ class DashboardActivity : AppCompatActivity() {
         val name = session.getCustomerName().ifEmpty { "مشترك" }
         val exp = session.getExpiresAt().ifEmpty { "مفتوح" }
         tvWelcome.text = "أهلاً بك، $name 🟢"
-        tvSubInfo.text = "الحسابات المسموحة: ${session.getMaxAccounts()} | الانتهاء: $exp\nالكود: ${session.getCode()}"
+        tvSubInfo.text = "الحسابات: ${session.getMaxAccounts()} | الانتهاء: $exp\nالكود: ${session.getCode()}"
 
         findViewById<MaterialCardView>(R.id.cardAccounts).setOnClickListener {
             startActivity(Intent(this, AccountsActivity::class.java))
@@ -50,13 +69,20 @@ class DashboardActivity : AppCompatActivity() {
         }
 
         val btnSettings = findViewById<MaterialButton>(R.id.btnBatteryOptimize).apply {
-            text = "⚙️ الإعدادات والتحديثات"
+            text = "⚙️ الإعدادات والنسخ الاحتياطي"
             setOnClickListener {
                 startActivity(Intent(this@DashboardActivity, SettingsActivity::class.java))
             }
         }
 
         (btnSettings.parent as? LinearLayout)?.let { parentLayout ->
+            tvLiveSummary = TextView(this).apply {
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                setPadding(8, 18, 8, 8)
+            }
+            parentLayout.addView(tvLiveSummary)
+
             val btnExitApp = MaterialButton(this).apply {
                 text = "🛑 إغلاق البرنامج نهائياً (إيقاف الخلفية)"
                 setBackgroundColor(ContextCompat.getColor(context, R.color.danger))
@@ -64,7 +90,7 @@ class DashboardActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = 16 }
+                ).apply { topMargin = 10 }
                 setOnClickListener {
                     AlertDialog.Builder(this@DashboardActivity)
                         .setTitle("🛑 إغلاق البرنامج نهائياً")
@@ -81,6 +107,62 @@ class DashboardActivity : AppCompatActivity() {
                 }
             }
             parentLayout.addView(btnExitApp)
+        }
+
+        requestInitialPermissionsOnce()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshLiveStats()
+    }
+
+    private fun refreshLiveStats() {
+        val accCount = db.getAllAccounts().size
+        val grpCount = db.getAllGroups().size
+        val runningCount = db.getAllCampaigns().count { it.status == "running" }
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val batOk = pm.isIgnoringBatteryOptimizations(packageName)
+        val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else true
+
+        tvLiveSummary.text =
+            "الحسابات المحفوظة: $accCount | المجموعات: $grpCount | الحملات الجارية: $runningCount\n" +
+                "الإشعارات: ${if (notifOk) "مفعّلة ✅" else "غير مفعّلة ⚠️"} | البطارية: ${if (batOk) "مستثناة ✅" else "غير مستثناة ⚠️"}"
+    }
+
+    private fun requestInitialPermissionsOnce() {
+        val prefs = getSharedPreferences("autofb_first_run_perms", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("asked_v1", false)) return
+        prefs.edit().putBoolean("asked_v1", true).apply()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        promptBatteryIfNeededFirstTime()
+    }
+
+    private fun promptBatteryIfNeededFirstTime() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+            AlertDialog.Builder(this)
+                .setTitle("⚡ استثناء تحسين البطارية")
+                .setMessage("لضمان عدم إيقاف النشر في الخلفية والإشعار الحي، يُفضّل استثناء التطبيق من تحسين البطارية الآن.")
+                .setPositiveButton("تفعيل الآن") { _, _ ->
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                            data = Uri.parse("package:$packageName")
+                        })
+                    }
+                }
+                .setNegativeButton("لاحقاً", null)
+                .show()
         }
     }
 }
