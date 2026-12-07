@@ -1,310 +1,580 @@
 package com.autofb.app.core.service
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
+import android.os.PowerManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.app.NotificationCompat
+import com.autofb.app.R
+import com.autofb.app.core.storage.CampaignItem
+import com.autofb.app.core.storage.CampaignTaskItem
+import com.autofb.app.core.storage.FbAccount
 import com.autofb.app.core.storage.LocalDbHelper
+import com.autofb.app.ui.dashboard.DashboardActivity
 import kotlinx.coroutines.*
+import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 
 class PublishForegroundService : Service() {
 
-    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private lateinit var db: LocalDbHelper
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var isRunningLoop = false
-
     companion object {
-        const val CHANNEL_ID = "autofb_publish_channel"
-        const val NOTIF_ID = 1001
-        const val ACTION_STOP_ALL = "com.autofb.app.STOP_ALL"
+        const val CHANNEL_ID = "autofb_live_publish_channel"
+        const val NOTIF_ID = 7077
+        const val ACTION_STOP_ALL = "com.autofb.app.ACTION_STOP_ALL"
+        const val ACTION_PAUSE_ALL = "com.autofb.app.ACTION_PAUSE_ALL"
+        const val ACTION_SHUTDOWN_APP = "com.autofb.app.ACTION_SHUTDOWN_APP"
+
+        private const val DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     }
+
+    private lateinit var db: LocalDbHelper
+    private var serviceJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var hiddenWebView: WebView? = null
+    private val isShuttingDown = AtomicBoolean(false)
 
     override fun onCreate() {
         super.onCreate()
         db = LocalDbHelper(this)
         createNotificationChannel()
+        acquireWakeLock()
+        startForeground(NOTIF_ID, buildLiveNotification("جاهز للنشر بالخلفية", "بانتظار بدء المهام...", 0, 0, 0, 0))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP_ALL) {
-            db.pauseAllCampaigns()
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_PAUSE_ALL -> {
+                db.pauseAllCampaigns()
+                updateNotification("⏸ تم إيقاف الحملات مؤقتاً", "اضغط استئناف من التطبيق للمتابعة", 0, 0, 0, 0)
+                return START_NOT_STICKY
+            }
+            ACTION_STOP_ALL -> {
+                db.pauseAllCampaigns()
+                serviceJob?.cancel()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_SHUTDOWN_APP -> {
+                isShuttingDown.set(true)
+                db.pauseAllCampaigns()
+                serviceJob?.cancel()
+                destroyHiddenWebView()
+                releaseWakeLock()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                android.os.Process.killProcess(android.os.Process.myPid())
+                return START_NOT_STICKY
+            }
         }
 
-        val notif = buildNotification("اوتو فيسبوك جاهز للنشر", "جاري فحص الحملات النشطة...")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, notif)
-        }
-
-        if (!isRunningLoop) {
-            isRunningLoop = true
-            startPublishingLoop()
+        if (serviceJob == null || serviceJob?.isActive != true) {
+            startWorkerLoop()
         }
         return START_STICKY
     }
 
-    private fun startPublishingLoop() {
-        serviceScope.launch {
-            var postsSinceCooldown = 0
-            while (isActive) {
+    private fun startWorkerLoop() {
+        serviceJob = CoroutineScope(Dispatchers.IO).launch {
+            var completedInSession = 0
+
+            while (isActive && !isShuttingDown.get()) {
                 val task = db.getNextPendingTask()
                 if (task == null) {
-                    updateNotification("اكتملت الحملات ✅", "لا توجد مهام نشر متبقية حالياً.")
-                    isRunningLoop = false
-                    delay(4000)
-                    stopSelf()
-                    break
-                }
-
-                val camp = db.getCampaignById(task.campaignId)
-                val acc = db.getAccountById(task.assignedAccountId)
-                if (camp == null || camp.status != "running" || acc == null) {
-                    db.updateTaskResult(task.id, task.campaignId, false, "", "الحملة متوقفة أو الحساب غير متاح")
+                    updateNotification(
+                        "✅ اكتملت جميع الحملات النشطة",
+                        "لا توجد مهام قيد الانتظار حالياً",
+                        0, 0, 0, 0
+                    )
+                    delay(8000L)
+                    if (db.getNextPendingTask() == null) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                        break
+                    }
                     continue
                 }
 
+                val campaign = db.getCampaignById(task.campaignId)
+                val account = db.getAccountById(task.assignedAccountId)
+
+                if (campaign == null || campaign.status != "running") {
+                    delay(3000L)
+                    continue
+                }
+
+                val remainingBefore = (campaign.totalTasks - campaign.successCount - campaign.failedCount).coerceAtLeast(1)
                 updateNotification(
-                    "جاري النشر: ${camp.name}",
-                    "الكروب: ${task.groupName} (${camp.successCount + camp.failedCount + 1}/${camp.totalTasks})"
+                    "🚀 ${campaign.name}",
+                    "جاري النشر في: ${task.groupName}",
+                    campaign.totalTasks,
+                    campaign.successCount,
+                    remainingBefore,
+                    campaign.failedCount
                 )
 
-                val fullText = buildString {
-                    if (camp.postText.isNotBlank()) append(camp.postText.trim())
-                    if (camp.linkUrl.isNotBlank()) {
-                        if (isNotEmpty()) append("\n")
-                        append(camp.linkUrl.trim())
-                    }
+                if (account == null || account.cookies.isBlank()) {
+                    db.updateTaskResult(task.id, campaign.id, false, "", "الحساب غير موجود أو جلسة الكوكيز فارغة")
+                    refreshCampaignNotification(campaign.id, "فشل: الحساب غير متوفر")
+                    delay(2000L)
+                    continue
                 }
 
-                val (ok, note) = publishViaHiddenWebView(acc.cookies, task.groupUrl, fullText, camp.mediaUri)
-                db.updateTaskResult(task.id, camp.id, ok, task.groupUrl, note)
-                if (!ok) {
-                    db.logError(acc.fbName, camp.name, task.groupName, note)
+                val result = executeDesktopPublishOnMainThread(account, campaign, task)
+                db.updateTaskResult(task.id, campaign.id, result.ok, result.postUrl, result.note)
+                if (!result.ok) {
+                    db.logError(account.fbName, campaign.name, task.groupName, result.note)
                 }
 
-                postsSinceCooldown++
-                if (camp.cooldownEvery > 0 && postsSinceCooldown >= camp.cooldownEvery) {
-                    postsSinceCooldown = 0
-                    updateNotification(
-                        "استراحة أمان تلقائية ⏸",
-                        "الانتظار ${camp.cooldownMinutes} دقيقة لحماية الحساب..."
-                    )
-                    delay(camp.cooldownMinutes * 60_000L)
+                completedInSession++
+                refreshCampaignNotification(
+                    campaign.id,
+                    if (result.ok) "✅ تم النشر في: ${task.groupName}" else "❌ فشل في: ${task.groupName}"
+                )
+
+                if (db.getNextPendingTask() == null) continue
+
+                if (campaign.cooldownEvery > 0 && completedInSession % campaign.cooldownEvery == 0) {
+                    val coolMs = campaign.cooldownMinutes.coerceAtLeast(1) * 60_000L
+                    refreshCampaignNotification(campaign.id, "⏳ استراحة أمان لمدة ${campaign.cooldownMinutes} دقيقة...")
+                    delay(coolMs)
                 } else {
-                    val waitMins = camp.intervalMinutes.coerceAtLeast(1)
-                    updateNotification(
-                        "انتظار الفاصل الزمني ⏳",
-                        "المنشور القادم بعد $waitMins دقيقة..."
-                    )
-                    delay(waitMins * 60_000L)
+                    val waitMs = campaign.intervalMinutes.coerceAtLeast(1) * 60_000L
+                    delay(waitMs)
                 }
             }
         }
     }
 
-    private suspend fun publishViaHiddenWebView(
-        cookies: String,
-        groupUrl: String,
-        textToPost: String,
-        mediaUriStr: String
-    ): Pair<Boolean, String> = suspendCancellableCoroutine { cont ->
-        mainHandler.post {
-            try {
-                val webView = WebView(applicationContext)
-                val cm = CookieManager.getInstance()
-                cm.removeAllCookies(null)
-                cm.flush()
-                cm.setAcceptCookie(true)
-                cookies.split(";").forEach { part ->
-                    val t = part.trim()
-                    if (t.isNotEmpty()) cm.setCookie("https://m.facebook.com", t)
+    private fun refreshCampaignNotification(campaignId: Long, statusLine: String) {
+        val c = db.getCampaignById(campaignId) ?: return
+        val remaining = (c.totalTasks - c.successCount - c.failedCount).coerceAtLeast(0)
+        updateNotification(
+            "📢 ${c.name}",
+            statusLine,
+            c.totalTasks,
+            c.successCount,
+            remaining,
+            c.failedCount
+        )
+    }
+
+    private data class PublishOutcome(val ok: Boolean, val postUrl: String, val note: String)
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun executeDesktopPublishOnMainThread(
+        account: FbAccount,
+        campaign: CampaignItem,
+        task: CampaignTaskItem
+    ): PublishOutcome = withContext(Dispatchers.Main) {
+        val deferred = CompletableDeferred<PublishOutcome>()
+
+        try {
+            destroyHiddenWebView()
+
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.removeAllCookies(null)
+            cm.flush()
+
+            account.cookies.split(";").forEach { raw ->
+                val pair = raw.trim()
+                if (pair.contains("=")) {
+                    cm.setCookie("https://www.facebook.com", "$pair; Domain=.facebook.com; Path=/")
+                    cm.setCookie("https://m.facebook.com", "$pair; Domain=.facebook.com; Path=/")
                 }
-                cm.flush()
-
-                webView.settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    allowFileAccess = true
-                    allowContentAccess = true
-                    userAgentString = "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
-                }
-
-                // تمرير الصورة أو الفيديو أو الملف تلقائياً عند فتح نافذة الاختيار داخل فيسبوك
-                webView.webChromeClient = object : WebChromeClient() {
-                    override fun onShowFileChooser(
-                        webView: WebView?,
-                        filePathCallback: ValueCallback<Array<Uri>>?,
-                        fileChooserParams: FileChooserParams?
-                    ): Boolean {
-                        if (mediaUriStr.isNotEmpty()) {
-                            try {
-                                filePathCallback?.onReceiveValue(arrayOf(Uri.parse(mediaUriStr)))
-                                return true
-                            } catch (_: Exception) {
-                            }
-                        }
-                        filePathCallback?.onReceiveValue(null)
-                        return true
-                    }
-                }
-
-                var finished = false
-                fun finishOnce(ok: Boolean, msg: String) {
-                    if (finished) return
-                    finished = true
-                    webView.destroy()
-                    if (cont.isActive) cont.resume(Pair(ok, msg)) {}
-                }
-
-                val timeoutMs = if (mediaUriStr.isNotEmpty()) 75_000L else 45_000L
-                mainHandler.postDelayed({ finishOnce(false, "انتهت مهلة تحميل صفحة الكروب أو رفع المرفق") }, timeoutMs)
-
-                webView.webViewClient = object : WebViewClient() {
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        super.onPageFinished(view, url)
-                        if (finished || view == null) return
-                        val u = url.orEmpty().lowercase()
-                        if (u.contains("login") || u.contains("checkpoint")) {
-                            finishOnce(false, "انتهت جلسة الحساب أو طلب تحقق أمني")
-                            return
-                        }
-
-                        val escapedText = textToPost
-                            .replace("\\", "\\\\")
-                            .replace("'", "\\'")
-                            .replace("\n", "\\n")
-
-                        mainHandler.postDelayed({
-                            val jsClickComposer = """
-                                (function() {
-                                    var btns = document.querySelectorAll("div[role='button'], button");
-                                    for (var i = 0; i < btns.length; i++) {
-                                        var t = (btns[i].innerText || '').trim();
-                                        if (t.indexOf('اكتب شيئاً') !== -1 || t.indexOf('Write something') !== -1 || t.indexOf('إنشاء منشور') !== -1) {
-                                            btns[i].click();
-                                            return 'CLICKED';
-                                        }
-                                    }
-                                    return 'NO_COMPOSER';
-                                })();
-                            """.trimIndent()
-
-                            view.evaluateJavascript(jsClickComposer) { res ->
-                                if (!res.contains("CLICKED")) {
-                                    finishOnce(false, "مربع النشر غير متاح (الكروب مغلق أو يتطلب انضماماً)")
-                                    return@evaluateJavascript
-                                }
-                                mainHandler.postDelayed({
-                                    val hasMedia = mediaUriStr.isNotEmpty()
-                                    val waitBeforePostMs = if (hasMedia) 8000 else 1500
-                                    val jsFillAndPost = """
-                                        (function() {
-                                            var box = document.querySelector("textarea, div[role='textbox']");
-                                            if (box && '$escapedText'.length > 0) {
-                                                box.focus();
-                                                if (box.tagName === 'TEXTAREA') {
-                                                    box.value = '$escapedText';
-                                                    box.dispatchEvent(new Event('input', { bubbles: true }));
-                                                } else {
-                                                    box.innerText = '$escapedText';
-                                                    box.dispatchEvent(new InputEvent('input', { bubbles: true }));
-                                                }
-                                            }
-                                            if (${hasMedia}) {
-                                                var fileInp = document.querySelector("input[type='file']");
-                                                if (fileInp) {
-                                                    fileInp.click();
-                                                } else {
-                                                    var mediaBtns = document.querySelectorAll("div[role='button'], button");
-                                                    for (var m = 0; m < mediaBtns.length; m++) {
-                                                        var mt = (mediaBtns[m].innerText || mediaBtns[m].getAttribute('aria-label') || '').trim();
-                                                        if (mt.indexOf('صورة') !== -1 || mt.indexOf('Photo') !== -1 || mt.indexOf('فيديو') !== -1) {
-                                                            mediaBtns[m].click();
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            setTimeout(function() {
-                                                var postBtns = document.querySelectorAll("button, div[role='button']");
-                                                for (var j = 0; j < postBtns.length; j++) {
-                                                    var lbl = (postBtns[j].innerText || postBtns[j].getAttribute('aria-label') || '').trim();
-                                                    if (lbl === 'نشر' || lbl === 'Post') {
-                                                        postBtns[j].click();
-                                                        break;
-                                                    }
-                                                }
-                                            }, $waitBeforePostMs);
-                                            return 'POSTING';
-                                        })();
-                                    """.trimIndent()
-
-                                    view.evaluateJavascript(jsFillAndPost) { r2 ->
-                                        if (!r2.contains("POSTING")) {
-                                            finishOnce(false, "تعذر العثور على مربع كتابة المنشور")
-                                        } else {
-                                            val finalWait = if (hasMedia) 14_000L else 5_000L
-                                            mainHandler.postDelayed({
-                                                finishOnce(true, "تم إرسال المنشور بنجاح")
-                                            }, finalWait)
-                                        }
-                                    }
-                                }, 2500L)
-                            }
-                        }, 3000L)
-                    }
-                }
-                webView.loadUrl(groupUrl)
-            } catch (e: Exception) {
-                if (cont.isActive) cont.resume(Pair(false, e.message ?: "خطأ غير متوقع")) {}
             }
+            cm.flush()
+
+            val desktopUrl = task.groupUrl
+                .replace("https://m.facebook.com/", "https://www.facebook.com/")
+                .replace("http://m.facebook.com/", "https://www.facebook.com/")
+
+            val fullText = buildString {
+                if (campaign.postText.isNotBlank()) append(campaign.postText.trim())
+                if (campaign.linkUrl.isNotBlank()) {
+                    if (isNotEmpty()) append("\n\n")
+                    append(campaign.linkUrl.trim())
+                }
+            }
+
+            val mediaUris: Array<Uri> = if (campaign.mediaUri.isNotBlank()) {
+                campaign.mediaUri.split("|")
+                    .mapNotNull { runCatching { Uri.parse(it.trim()) }.getOrNull() }
+                    .toTypedArray()
+            } else {
+                emptyArray()
+            }
+
+            val webView = WebView(this@PublishForegroundService)
+            hiddenWebView = webView
+            cm.setAcceptThirdPartyCookies(webView, true)
+
+            webView.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                allowFileAccess = true
+                allowContentAccess = true
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                userAgentString = DESKTOP_UA
+            }
+
+            webView.webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(
+                    view: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    if (mediaUris.isNotEmpty()) {
+                        filePathCallback?.onReceiveValue(mediaUris)
+                    } else {
+                        filePathCallback?.onReceiveValue(null)
+                    }
+                    return true
+                }
+            }
+
+            var scriptInjected = false
+
+            webView.addJavascriptInterface(object {
+                @JavascriptInterface
+                fun onDone(ok: Boolean, postUrl: String, note: String) {
+                    if (!deferred.isCompleted) {
+                        deferred.complete(PublishOutcome(ok, postUrl, note))
+                    }
+                }
+            }, "AndroidBridge")
+
+            webView.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    val currentUrl = url ?: ""
+                    if (currentUrl.contains("/login") || currentUrl.contains("checkpoint")) {
+                        if (!deferred.isCompleted) {
+                            deferred.complete(PublishOutcome(false, "", "انتهت جلسة الحساب أو يطلب تحقق أمان (Checkpoint)"))
+                        }
+                        return
+                    }
+                    if (!scriptInjected && currentUrl.contains("/groups/")) {
+                        scriptInjected = true
+                        val escapedText = JSONObject.quote(fullText)
+                        val hasMedia = mediaUris.isNotEmpty()
+                        val js = buildDesktopAutoPostJs(escapedText, hasMedia, desktopUrl)
+                        view?.evaluateJavascript(js, null)
+                    }
+                }
+            }
+
+            webView.loadUrl(desktopUrl)
+
+            withTimeoutOrNull(95_000L) {
+                deferred.await()
+            } ?: PublishOutcome(false, "", "انتهت مهلة تحميل أو نشر الصفحة في الخلفية")
+        } catch (e: Exception) {
+            PublishOutcome(false, "", "خطأ تقني أثناء النشر: ${e.message}")
+        } finally {
+            destroyHiddenWebView()
+        }
+    }
+
+    private fun buildDesktopAutoPostJs(escapedText: String, hasMedia: Boolean, fallbackGroupUrl: String): String {
+        return """
+        (function() {
+            const POST_TEXT = $escapedText;
+            const HAS_MEDIA = $hasMedia;
+            const GROUP_URL = "$fallbackGroupUrl";
+            let finished = false;
+            function finish(ok, postUrl, note) {
+                if (finished) return;
+                finished = true;
+                try { AndroidBridge.onDone(ok, postUrl || "", note || ""); } catch(e) {}
+            }
+
+            function isVisible(el) {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            }
+
+            function findComposerTrigger() {
+                const candidates = Array.from(document.querySelectorAll('[role="button"], div[tabindex="0"], span'));
+                for (const el of candidates) {
+                    if (!isVisible(el)) continue;
+                    const t = (el.innerText || el.getAttribute('aria-label') || '').trim();
+                    if (!t) continue;
+                    if (
+                        t.includes('اكتب شيئاً') ||
+                        t.includes('بم تفكر') ||
+                        t.includes('إنشاء منشور') ||
+                        t.includes('Write something') ||
+                        t.includes('Create a public post') ||
+                        t.includes("What's on your mind")
+                    ) {
+                        return el.closest('[role="button"]') || el;
+                    }
+                }
+                return null;
+            }
+
+            function findEditorBox() {
+                const boxes = Array.from(document.querySelectorAll('[role="dialog"] [role="textbox"][contenteditable="true"], [role="textbox"][contenteditable="true"]'));
+                for (const b of boxes) {
+                    if (isVisible(b)) return b;
+                }
+                return null;
+            }
+
+            function findPostSubmitButton() {
+                const scope = document.querySelector('[role="dialog"]') || document;
+                const btns = Array.from(scope.querySelectorAll('[role="button"], button'));
+                for (const b of btns) {
+                    if (!isVisible(b)) continue;
+                    const aria = (b.getAttribute('aria-label') || '').trim();
+                    const txt = (b.innerText || '').trim();
+                    if (aria === 'نشر' || aria === 'Post' || txt === 'نشر' || txt === 'Post') {
+                        if (b.getAttribute('aria-disabled') === 'true' || b.disabled) return { btn: b, disabled: true };
+                        return { btn: b, disabled: false };
+                    }
+                }
+                return null;
+            }
+
+            function triggerMediaInput() {
+                const scope = document.querySelector('[role="dialog"]') || document;
+                const fileInput = scope.querySelector('input[type="file"]');
+                if (fileInput) {
+                    fileInput.click();
+                    return true;
+                }
+                const mediaBtns = Array.from(scope.querySelectorAll('[role="button"]'));
+                for (const b of mediaBtns) {
+                    const label = (b.getAttribute('aria-label') || b.innerText || '').trim();
+                    if (label.includes('صورة/فيديو') || label.includes('Photo/video') || label.includes('صورة')) {
+                        b.click();
+                        setTimeout(() => {
+                            const fi = (document.querySelector('[role="dialog"]') || document).querySelector('input[type="file"]');
+                            if (fi) fi.click();
+                        }, 1200);
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            function extractPublishedPostUrl() {
+                const links = Array.from(document.querySelectorAll('a[href*="/posts/"], a[href*="/permalink/"], a[href*="multi_permalinks="]'));
+                for (const a of links) {
+                    const href = a.href || '';
+                    if (href.includes('/groups/') && (href.includes('/posts/') || href.includes('/permalink/') || href.includes('multi_permalinks='))) {
+                        return href.split('?')[0];
+                    }
+                }
+                return GROUP_URL;
+            }
+
+            let stepTries = 0;
+            const interval = setInterval(() => {
+                stepTries++;
+                if (stepTries > 28) {
+                    clearInterval(interval);
+                    const bodyTxt = document.body ? document.body.innerText : '';
+                    if (bodyTxt.includes('انضمام إلى المجموعة') || bodyTxt.includes('Join group')) {
+                        finish(false, "", "الحساب غير منضم لهذه المجموعة");
+                    } else {
+                        finish(false, "", "مربع النشر غير متاح أو الكروب مقيد النشر");
+                    }
+                    return;
+                }
+
+                let editor = findEditorBox();
+                if (!editor) {
+                    const trigger = findComposerTrigger();
+                    if (trigger) trigger.click();
+                    return;
+                }
+
+                clearInterval(interval);
+
+                setTimeout(() => {
+                    editor.focus();
+                    try {
+                        document.execCommand('selectAll', false, null);
+                        document.execCommand('insertText', false, POST_TEXT);
+                    } catch(e) {
+                        editor.innerText = POST_TEXT;
+                    }
+                    editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: POST_TEXT }));
+
+                    if (HAS_MEDIA) {
+                        triggerMediaInput();
+                    }
+
+                    const waitBeforeClick = HAS_MEDIA ? 9000 : 3500;
+                    setTimeout(() => {
+                        let clickAttempts = 0;
+                        const clickTimer = setInterval(() => {
+                            clickAttempts++;
+                            const found = findPostSubmitButton();
+                            if (found && !found.disabled) {
+                                clearInterval(clickTimer);
+                                found.btn.click();
+
+                                setTimeout(() => {
+                                    const dialogStillOpen = document.querySelector('[role="dialog"] [role="textbox"]');
+                                    const pageText = document.body ? document.body.innerText : '';
+                                    if (pageText.includes('تم إرسال منشورك') || pageText.includes('pending approval') || pageText.includes('موافقة المسؤول')) {
+                                        const pUrl = extractPublishedPostUrl();
+                                        finish(true, pUrl, "تم الإرسال وبانتظار موافقة مشرف الكروب");
+                                    } else if (!dialogStillOpen) {
+                                        const pUrl = extractPublishedPostUrl();
+                                        finish(true, pUrl, "تم النشر بنجاح");
+                                    } else {
+                                        finish(false, "", "تعذر إتمام النشر بعد الضغط على زر النشر");
+                                    }
+                                }, 8500);
+                            } else if (clickAttempts > 15) {
+                                clearInterval(clickTimer);
+                                finish(false, "", "زر النشر غير مفعل أو لم يظهر");
+                            }
+                        }, 1000);
+                    }, waitBeforeClick);
+                }, 1500);
+            }, 1500);
+        })();
+        """.trimIndent()
+    }
+
+    private fun destroyHiddenWebView() {
+        try {
+            hiddenWebView?.stopLoading()
+            hiddenWebView?.destroy()
+            hiddenWebView = null
+        } catch (_: Exception) {
         }
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
+            val channel = NotificationChannel(
                 CHANNEL_ID,
-                "النشر التلقائي - اوتو فيسبوك",
+                "متابعة النشر التلقائي المباشرة",
                 NotificationManager.IMPORTANCE_LOW
-            )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+            ).apply {
+                description = "يعرض عدد المنشورات المنجزة والمتبقية أثناء العمل بالخلفية"
+                setShowBadge(false)
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(title: String, body: String): Notification {
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setOngoing(true)
-            .build()
+    private fun updateNotification(
+        title: String,
+        subtitle: String,
+        total: Int,
+        success: Int,
+        remaining: Int,
+        failed: Int
+    ) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID, buildLiveNotification(title, subtitle, total, success, remaining, failed))
     }
 
-    private fun updateNotification(title: String, body: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_ID, buildNotification(title, body))
+    private fun buildLiveNotification(
+        title: String,
+        subtitle: String,
+        total: Int,
+        success: Int,
+        remaining: Int,
+        failed: Int
+    ): Notification {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, DashboardActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val pauseIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, PublishForegroundService::class.java).apply { action = ACTION_PAUSE_ALL },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val shutdownIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, PublishForegroundService::class.java).apply { action = ACTION_SHUTDOWN_APP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val statsLine = if (total > 0) {
+            "✅ نُشر: $success | ⏳ المتبقي: $remaining | ❌ فشل: $failed (الإجمالي: $total)"
+        } else {
+            subtitle
+        }
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_popup_sync)
+            .setContentTitle(title)
+            .setContentText(statsLine)
+            .setStyle(
+                NotificationCompat.BigTextStyle()
+                    .bigText("$subtitle\n$statsLine")
+            )
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openAppIntent)
+            .addAction(android.R.drawable.ic_media_pause, "⏸ إيقاف مؤقت", pauseIntent)
+            .addAction(android.R.drawable.ic_delete, "🛑 إغلاق نهائي", shutdownIntent)
+
+        if (total > 0) {
+            builder.setProgress(total, success + failed, false)
+        }
+        return builder.build()
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AutoFB::PublishWakeLock").apply {
+                acquire(6 * 60 * 60 * 1000L)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
     }
 
     override fun onDestroy() {
-        serviceScope.cancel()
+        serviceJob?.cancel()
+        destroyHiddenWebView()
+        releaseWakeLock()
         super.onDestroy()
     }
 
