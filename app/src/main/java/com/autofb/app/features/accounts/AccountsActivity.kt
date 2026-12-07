@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.autofb.app.R
@@ -25,8 +26,63 @@ class AccountsActivity : AppCompatActivity() {
         container = findViewById(R.id.llAccountsContainer)
 
         findViewById<MaterialButton>(R.id.btnAddAccount).setOnClickListener {
-            startActivity(Intent(this, FbLoginActivity::class.java))
+            showLanguageNoticeDialog()
         }
+    }
+
+    private fun showLanguageNoticeDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 36, 48, 24)
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val title = TextView(this).apply {
+            text = "⚠️ تنبيه مهم قبل إضافة الحساب"
+            textSize = 18f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val dialog = AlertDialog.Builder(this).setView(box).create()
+
+        val btnCloseX = TextView(this).apply {
+            text = "✕"
+            textSize = 20f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.danger))
+            setPadding(24, 8, 8, 8)
+            setOnClickListener { dialog.dismiss() }
+        }
+
+        val msg = TextView(this).apply {
+            text = "لضمان عمل النشر التلقائي بدون أي مشاكل:\n\n• إذا كان حسابك في فيسبوك باللغة العربية، اجعل التطبيق باللغة العربية.\n• وإذا كان حسابك في فيسبوك باللغة الإنجليزية، اجعل التطبيق باللغة الإنجليزية."
+            textSize = 15f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, 24, 0, 32)
+        }
+
+        val btnContinue = MaterialButton(this).apply {
+            text = "فهمت • متابعة لتسجيل الدخول"
+            cornerRadius = 28
+            setOnClickListener {
+                dialog.dismiss()
+                startActivity(Intent(this@AccountsActivity, FbLoginActivity::class.java))
+            }
+        }
+
+        headerRow.addView(title)
+        headerRow.addView(btnCloseX)
+        box.addView(headerRow)
+        box.addView(msg)
+        box.addView(btnContinue)
+
+        dialog.show()
     }
 
     override fun onResume() {
@@ -67,6 +123,8 @@ class AccountsActivity : AppCompatActivity() {
                 setPadding(38, 32, 38, 32)
             }
 
+            val statusBadge = if (acc.status == "active") "🟢 جلسة نشطة" else "🔴 تحتاج إعادة تسجيل دخول"
+
             val tvName = TextView(this).apply {
                 text = "👤 ${acc.fbName}"
                 textSize = 17f
@@ -74,7 +132,7 @@ class AccountsActivity : AppCompatActivity() {
                 setTypeface(null, android.graphics.Typeface.BOLD)
             }
             val tvId = TextView(this).apply {
-                text = "المعرّف: ${acc.fbUid}  •  🟢 جلسة نشطة"
+                text = "المعرّف: ${acc.fbUid}  •  $statusBadge"
                 textSize = 13f
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
                 setPadding(0, 8, 0, 18)
