@@ -1,157 +1,177 @@
 package com.autofb.app.features.settings
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
-import androidx.core.os.LocaleListCompat
 import com.autofb.app.R
+import com.autofb.app.core.storage.BackupManager
 import com.autofb.app.core.updater.AppUpdater
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.card.MaterialCardView
 
 class SettingsActivity : AppCompatActivity() {
 
     companion object {
-        private const val PREF_NAME = "autofb_ui_prefs"
+        private const val PREFS_NAME = "autofb_settings"
         private const val KEY_THEME = "theme_mode"
 
         fun applySavedTheme(context: Context) {
-            val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            val mode = prefs.getInt(KEY_THEME, AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
+            val mode = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getInt(KEY_THEME, AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
             AppCompatDelegate.setDefaultNightMode(mode)
         }
     }
 
-    @SuppressLint("BatteryLife")
+    private var waitingBatteryReturn = false
+    private lateinit var tvBatteryStatus: TextView
+
+    private val restoreLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            if (uri == null) return@registerForActivityResult
+            BackupManager.restoreBackupFromUri(this, uri).fold(
+                onSuccess = {
+                    Toast.makeText(
+                        this,
+                        "✅ تمت استعادة قاعدة البيانات بنجاح. أعد فتح التطبيق لتحديث القوائم.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                },
+                onFailure = { err ->
+                    Toast.makeText(this, "❌ فشل الاستعادة: ${err.message}", Toast.LENGTH_LONG).show()
+                }
+            )
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        applySavedTheme(this)
         super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_settings)
 
-        val currentVer = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.0"
-        } catch (_: Exception) {
-            "1.0.0"
+        findViewById<MaterialButton>(R.id.btnThemeLight).setOnClickListener {
+            saveTheme(AppCompatDelegate.MODE_NIGHT_NO)
+        }
+        findViewById<MaterialButton>(R.id.btnThemeDark).setOnClickListener {
+            saveTheme(AppCompatDelegate.MODE_NIGHT_YES)
+        }
+        findViewById<MaterialButton>(R.id.btnThemeSystem).setOnClickListener {
+            saveTheme(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
         }
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(ContextCompat.getColor(context, R.color.bg_screen))
-            setPadding(36, 36, 36, 36)
+        val tvVersion = findViewById<TextView>(R.id.tvCurrentVersion)
+        val versionName = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0"
+        }.getOrDefault("1.0")
+        tvVersion.text = "الإصدار الحالي: $versionName"
+
+        findViewById<MaterialButton>(R.id.btnCheckUpdate).setOnClickListener {
+            AppUpdater.checkForUpdate(this, manual = true)
         }
 
-        val tvTitle = TextView(this).apply {
-            text = "⚙️ الإعدادات والتحديثات"
-            textSize = 22f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-            setPadding(0, 0, 0, 28)
+        val btnBattery = findViewById<MaterialButton>(R.id.btnIgnoreBattery)
+        tvBatteryStatus = TextView(this).apply {
+            textSize = 13f
+            setPadding(4, 10, 4, 4)
         }
-        root.addView(tvTitle)
+        (btnBattery.parent as? LinearLayout)?.addView(tvBatteryStatus)
 
-        // بطاقة المظهر (تطبيق فوري)
-        root.addView(buildSectionCard("🌗 المظهر (تطبيق فوري)") { box ->
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            row.addView(makeActionBtn("☀️ نهاري") { saveAndApplyTheme(AppCompatDelegate.MODE_NIGHT_NO) })
-            row.addView(makeActionBtn("🌙 ليلي", 12) { saveAndApplyTheme(AppCompatDelegate.MODE_NIGHT_YES) })
-            row.addView(makeActionBtn("📱 تلقائي", 12) { saveAndApplyTheme(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM) })
-            box.addView(row)
-        })
-
-        // بطاقة اللغة (تطبيق فوري)
-        root.addView(buildSectionCard("🌐 اللغة / Language (تطبيق فوري)") { box ->
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            row.addView(makeActionBtn("العربية") {
-                AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags("ar"))
-            })
-            row.addView(makeActionBtn("English", 16) {
-                AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags("en"))
-            })
-            box.addView(row)
-        })
-
-        // بطاقة التحديث التلقائي
-        root.addView(buildSectionCard("🚀 تحديث التطبيق (الإصدار الحالي: $currentVer)") { box ->
-            val btnCheck = MaterialButton(this).apply {
-                text = "🔄 فحص التحديثات الآن"
-                setOnClickListener {
-                    AppUpdater.checkForUpdate(this@SettingsActivity, manual = true)
+        btnBattery.setOnClickListener {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (pm.isIgnoringBatteryOptimizations(packageName)) {
+                updateBatteryStatusLabel()
+                Toast.makeText(this, "✅ استثناء البطارية مفعّل مسبقاً.", Toast.LENGTH_SHORT).show()
+            } else {
+                waitingBatteryReturn = true
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:$packageName")
+                    })
+                }.onFailure {
+                    waitingBatteryReturn = false
+                    Toast.makeText(this, "تعذر فتح إعدادات البطارية تلقائياً.", Toast.LENGTH_SHORT).show()
                 }
             }
-            box.addView(btnCheck)
-        })
+        }
 
-        // بطاقة البطارية
-        root.addView(buildSectionCard("🔋 استمرار النشر بالخلفية") { box ->
-            val btnBat = MaterialButton(this).apply {
-                text = "⚡ استثناء من تحسين البطارية"
+        (btnBattery.parent as? LinearLayout)?.let { parent ->
+            val btnBackup = MaterialButton(this).apply {
+                text = "💾 نسخ احتياطي لقاعدة البيانات"
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = 16 }
                 setOnClickListener {
-                    try {
-                        val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                            data = Uri.parse("package:$packageName")
+                    BackupManager.exportBackupToDownloads(this@SettingsActivity).fold(
+                        onSuccess = { path ->
+                            Toast.makeText(this@SettingsActivity, "✅ تم حفظ النسخة في:\n$path", Toast.LENGTH_LONG).show()
+                        },
+                        onFailure = { err ->
+                            Toast.makeText(this@SettingsActivity, "❌ فشل النسخ الاحتياطي: ${err.message}", Toast.LENGTH_LONG).show()
                         }
-                        startActivity(i)
-                    } catch (_: Exception) {
-                        Toast.makeText(context, "يمكنك تفعيل الاستثناء من إعدادات البطارية في الموبايل.", Toast.LENGTH_LONG).show()
-                    }
+                    )
                 }
             }
-            box.addView(btnBat)
-        })
 
-        val scroll = ScrollView(this).apply { addView(root) }
-        setContentView(scroll)
+            val btnRestore = MaterialButton(this).apply {
+                text = "♻️ استعادة نسخة احتياطية"
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = 10 }
+                setOnClickListener {
+                    restoreLauncher.launch(arrayOf("*/*"))
+                }
+            }
+
+            parent.addView(btnBackup)
+            parent.addView(btnRestore)
+        }
+
+        updateBatteryStatusLabel()
     }
 
-    private fun saveAndApplyTheme(mode: Int) {
-        getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putInt(KEY_THEME, mode).apply()
+    override fun onResume() {
+        super.onResume()
+        updateBatteryStatusLabel()
+        if (waitingBatteryReturn) {
+            waitingBatteryReturn = false
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val enabled = pm.isIgnoringBatteryOptimizations(packageName)
+            Toast.makeText(
+                this,
+                if (enabled) "✅ تم تفعيل استثناء تحسين البطارية بنجاح" else "⚠️ لم يتم تفعيل استثناء تحسين البطارية بعد",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun updateBatteryStatusLabel() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val enabled = pm.isIgnoringBatteryOptimizations(packageName)
+        tvBatteryStatus.text = if (enabled) {
+            "حالة البطارية: ✅ مستثنى من القيود (لن يتوقف بالخلفية)"
+        } else {
+            "حالة البطارية: ⚠️ غير مستثنى (اضغط الزر أعلاه لتفعيله)"
+        }
+        tvBatteryStatus.setTextColor(
+            ContextCompat.getColor(this, if (enabled) R.color.success else R.color.warning)
+        )
+    }
+
+    private fun saveTheme(mode: Int) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_THEME, mode)
+            .apply()
         AppCompatDelegate.setDefaultNightMode(mode)
-    }
-
-    private fun makeActionBtn(label: String, marginStartPx: Int = 0, onClick: () -> Unit): MaterialButton {
-        return MaterialButton(this).apply {
-            text = label
-            layoutParams = LinearLayout.LayoutParams(
-                0,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                1f
-            ).apply { marginStart = marginStartPx }
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun buildSectionCard(title: String, contentBuilder: (LinearLayout) -> Unit): MaterialCardView {
-        val card = MaterialCardView(this).apply {
-            radius = 32f
-            cardElevation = 3f
-            setCardBackgroundColor(ContextCompat.getColor(context, R.color.card_bg))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 24 }
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(32, 28, 32, 28)
-        }
-        val tv = TextView(this).apply {
-            text = title
-            textSize = 15f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-            setPadding(0, 0, 0, 16)
-        }
-        box.addView(tv)
-        contentBuilder(box)
-        card.addView(box)
-        return card
+        recreate()
     }
 }
