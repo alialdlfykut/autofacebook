@@ -4,7 +4,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -19,6 +18,7 @@ import androidx.core.content.ContextCompat
 import com.autofb.app.R
 import com.autofb.app.core.service.PublishForegroundService
 import com.autofb.app.core.storage.LocalDbHelper
+import com.autofb.app.features.accounts.FbBrowserActivity
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 
@@ -168,24 +168,45 @@ class CampaignDetailsActivity : AppCompatActivity() {
                 setPadding(0, 8, 0, 12)
             }
 
-            val btnOpenUrl = MaterialButton(this).apply {
-                text = "🔗 فتح رابط المجموعة"
+            val btnsRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            val btnOpenGroup = MaterialButton(this).apply {
+                text = "🔗 رابط المجموعة"
                 setOnClickListener {
-                    val targetUrl = t.postUrl.ifBlank { t.groupUrl }
-                    try {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
-                    } catch (_: Exception) {
-                        Toast.makeText(context, "تعذر فتح الرابط.", Toast.LENGTH_SHORT).show()
+                    openInSessionBrowser(t.groupUrl.replace("m.facebook.com", "www.facebook.com"))
+                }
+            }
+            btnsRow.addView(btnOpenGroup)
+
+            if (t.status == "success" && t.postUrl.isNotBlank()) {
+                val btnOpenPost = MaterialButton(this).apply {
+                    text = "📄 رابط المنشور"
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginStart = 12 }
+                    setOnClickListener {
+                        openInSessionBrowser(t.postUrl)
                     }
                 }
+                btnsRow.addView(btnOpenPost)
             }
 
             box.addView(tvName)
             box.addView(tvNote)
-            box.addView(btnOpenUrl)
+            box.addView(btnsRow)
             card.addView(box)
             listContainer.addView(card)
         }
+    }
+
+    private fun openInSessionBrowser(url: String) {
+        val i = Intent(this, FbBrowserActivity::class.java).apply {
+            putExtra("target_url", url)
+        }
+        startActivity(i)
     }
 
     private fun copyReportToClipboard() {
@@ -195,7 +216,9 @@ class CampaignDetailsActivity : AppCompatActivity() {
         sb.append("تقرير الحملة: ${camp.name}\n")
         sb.append("الإجمالي: ${camp.totalTasks} | نجح: ${camp.successCount} | فشل: ${camp.failedCount}\n\n")
         for (t in tasks) {
-            sb.append("• ${t.groupName} [${t.status}]\n  الرابط: ${t.groupUrl}\n  الملاحظة: ${t.note}\n")
+            sb.append("• ${t.groupName} [${t.status}]\n  رابط المجموعة: ${t.groupUrl}\n")
+            if (t.postUrl.isNotBlank()) sb.append("  رابط المنشور: ${t.postUrl}\n")
+            sb.append("  الملاحظة: ${t.note}\n")
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("Campaign Report", sb.toString()))
