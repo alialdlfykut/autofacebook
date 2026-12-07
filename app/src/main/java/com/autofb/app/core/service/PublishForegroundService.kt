@@ -26,7 +26,9 @@ import com.autofb.app.core.storage.FbAccount
 import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.ui.dashboard.DashboardActivity
 import kotlinx.coroutines.*
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 
@@ -37,6 +39,7 @@ class PublishForegroundService : Service() {
         const val NOTIF_ID = 7077
         const val ACTION_STOP_ALL = "com.autofb.app.ACTION_STOP_ALL"
         const val ACTION_PAUSE_ALL = "com.autofb.app.ACTION_PAUSE_ALL"
+        const val ACTION_RESUME_ALL = "com.autofb.app.ACTION_RESUME_ALL"
         const val ACTION_SHUTDOWN_APP = "com.autofb.app.ACTION_SHUTDOWN_APP"
 
         private const val DESKTOP_UA =
@@ -48,6 +51,7 @@ class PublishForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var hiddenWebView: WebView? = null
     private val isShuttingDown = AtomicBoolean(false)
+    private var isPausedState = false
 
     override fun onCreate() {
         super.onCreate()
@@ -63,15 +67,30 @@ class PublishForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_PAUSE_ALL -> {
+                isPausedState = true
                 db.pauseAllCampaigns()
                 updateNotification(
                     "⏸ تم إيقاف الحملات مؤقتاً",
-                    "اضغط لفتح التطبيق واستئناف النشر",
+                    "اضغط «استئناف» من الإشعار لإكمال النشر",
                     0, 0, 0, 0
                 )
                 return START_NOT_STICKY
             }
+            ACTION_RESUME_ALL -> {
+                isPausedState = false
+                db.resumeAllPausedCampaigns()
+                updateNotification(
+                    "▶ جاري استئناف النشر...",
+                    "إكمال المهام من نقطة التوقف",
+                    0, 0, 0, 0
+                )
+                if (serviceJob == null || serviceJob?.isActive != true) {
+                    startWorkerLoop()
+                }
+                return START_STICKY
+            }
             ACTION_STOP_ALL -> {
+                isPausedState = false
                 db.pauseAllCampaigns()
                 serviceJob?.cancel()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -91,6 +110,7 @@ class PublishForegroundService : Service() {
             }
         }
 
+        isPausedState = false
         if (serviceJob == null || serviceJob?.isActive != true) {
             startWorkerLoop()
         }
@@ -102,6 +122,11 @@ class PublishForegroundService : Service() {
             var completedInSession = 0
 
             while (isActive && !isShuttingDown.get()) {
+                if (isPausedState) {
+                    delay(3000L)
+                    continue
+                }
+
                 val task = db.getNextPendingTask()
                 if (task == null) {
                     updateNotification(
@@ -110,7 +135,7 @@ class PublishForegroundService : Service() {
                         0, 0, 0, 0
                     )
                     delay(8000L)
-                    if (db.getNextPendingTask() == null) {
+                    if (db.getNextPendingTask() == null && !isPausedState) {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                         break
@@ -119,11 +144,15 @@ class PublishForegroundService : Service() {
                 }
 
                 val campaign = db.getCampaignById(task.campaignId)
-                val account = db.getAccountById(task.assignedAccountId)
-
                 if (campaign == null || campaign.status != "running") {
                     delay(3000L)
                     continue
+                }
+
+                // جلب الحساب المعيّن، أو التبديل التلقائي لحساب سليم إذا انتهت جلسة الحساب
+                var account = db.getAccountById(task.assignedAccountId)
+                if (account == null || account.cookies.isBlank() || account.status != "active") {
+                    account = db.getAllAccounts().firstOrNull { it.status == "active" && it.cookies.isNotBlank() }
                 }
 
                 val remainingBefore = (campaign.totalTasks - campaign.successCount - campaign.failedCount).coerceAtLeast(1)
@@ -137,13 +166,19 @@ class PublishForegroundService : Service() {
                 )
 
                 if (account == null || account.cookies.isBlank()) {
-                    db.updateTaskResult(task.id, campaign.id, false, "", "الحساب غير موجود أو جلسة الكوكيز فارغة")
-                    refreshCampaignNotification(campaign.id, "فشل: الحساب غير متوفر")
+                    db.updateTaskResult(task.id, campaign.id, false, "", "لا يوجد حساب نشط أو جلسة الكوكيز فارغة")
+                    refreshCampaignNotification(campaign.id, "فشل: لا يوجد حساب نشط")
                     delay(2000L)
                     continue
                 }
 
                 val result = executeDesktopPublishOnMainThread(account, campaign, task)
+
+                // إذا انتهت الجلسة، نعلم الحساب كمنتهي حتى تتخطاه المهام القادمة تلقائياً
+                if (!result.ok && (result.note.contains("انتهت جلسة") || result.note.contains("Checkpoint"))) {
+                    db.markAccountExpired(account.id, result.note)
+                }
+
                 db.updateTaskResult(task.id, campaign.id, result.ok, result.postUrl, result.note)
                 if (!result.ok) {
                     db.logError(account.fbName, campaign.name, task.groupName, result.note)
@@ -155,16 +190,19 @@ class PublishForegroundService : Service() {
                     if (result.ok) "✅ تم النشر في: ${task.groupName}" else "❌ فشل في: ${task.groupName}"
                 )
 
-                if (db.getNextPendingTask() == null) continue
+                if (db.getNextPendingTask() == null || isPausedState) continue
 
-                val jitterMs = Random.nextLong(-10_000L, 15_000L)
+                // الفواصل الزمنية بالدقيقة دائماً (عشوائية بين الحد الأدنى والأقصى)
                 if (campaign.cooldownEvery > 0 && completedInSession % campaign.cooldownEvery == 0) {
-                    val coolMs = (campaign.cooldownMinutes.coerceAtLeast(1) * 60_000L + jitterMs).coerceAtLeast(15_000L)
-                    refreshCampaignNotification(campaign.id, "⏳ استراحة أمان لمدة ${campaign.cooldownMinutes} دقيقة...")
-                    delay(coolMs)
+                    val coolMins = campaign.cooldownMinutes.coerceAtLeast(1)
+                    refreshCampaignNotification(campaign.id, "⏳ استراحة أمان لمدة $coolMins دقيقة...")
+                    delay(coolMins * 60_000L)
                 } else {
-                    val waitMs = (campaign.intervalMinutes.coerceAtLeast(1) * 60_000L + jitterMs).coerceAtLeast(10_000L)
-                    delay(waitMs)
+                    val minM = campaign.intervalMinutes.coerceAtLeast(1)
+                    val maxM = campaign.intervalMaxMinutes.coerceAtLeast(minM)
+                    val chosenMins = if (maxM > minM) Random.nextInt(minM, maxM + 1) else minM
+                    refreshCampaignNotification(campaign.id, "⏱ انتظار $chosenMins دقيقة قبل المجموعة التالية...")
+                    delay(chosenMins * 60_000L)
                 }
             }
         }
@@ -185,6 +223,26 @@ class PublishForegroundService : Service() {
 
     private data class PublishOutcome(val ok: Boolean, val postUrl: String, val note: String)
 
+    private fun resolvePostContent(campaign: CampaignItem, task: CampaignTaskItem): Triple<String, String, List<String>> {
+        if (campaign.postsJson.isNotBlank()) {
+            runCatching {
+                val arr = JSONArray(campaign.postsJson)
+                if (task.postIndex in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(task.postIndex)
+                    val t = obj.optString("text", "")
+                    val l = obj.optString("link", "")
+                    val m = obj.optString("media", "")
+                    val mediaList = if (m.isNotBlank()) m.split("|").filter { it.isNotBlank() } else emptyList()
+                    return Triple(t, l, mediaList)
+                }
+            }
+        }
+        val fallbackMedia = if (campaign.mediaUri.isNotBlank()) {
+            campaign.mediaUri.split("|").filter { it.isNotBlank() }
+        } else emptyList()
+        return Triple(campaign.postText, campaign.linkUrl, fallbackMedia)
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun executeDesktopPublishOnMainThread(
         account: FbAccount,
@@ -196,6 +254,7 @@ class PublishForegroundService : Service() {
         try {
             destroyHiddenWebView()
 
+            // عزل كامل للكوكيز عند كل عملية نشر
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)
             cm.removeAllCookies(null)
@@ -214,20 +273,43 @@ class PublishForegroundService : Service() {
                 .replace("https://m.facebook.com/", "https://www.facebook.com/")
                 .replace("http://m.facebook.com/", "https://www.facebook.com/")
 
+            val (rawText, rawLink, mediaRawList) = resolvePostContent(campaign, task)
+
+            // دمج اسم المجموعة والعبارة الترحيبية عند النشر فقط + مضاد السبام
             val fullText = buildString {
-                if (campaign.postText.isNotBlank()) append(campaign.postText.trim())
-                if (campaign.linkUrl.isNotBlank()) {
+                if (campaign.addGroupName) {
+                    val header = if (campaign.groupPrefix.isNotBlank()) {
+                        "${campaign.groupPrefix.trim()} ${task.groupName}"
+                    } else {
+                        task.groupName
+                    }
+                    append(header)
+                    if (rawText.isNotBlank() || rawLink.isNotBlank()) append("\n\n")
+                }
+                if (rawText.isNotBlank()) append(rawText.trim())
+                if (rawLink.isNotBlank()) {
                     if (isNotEmpty()) append("\n\n")
-                    append(campaign.linkUrl.trim())
+                    append(rawLink.trim())
+                }
+                if (campaign.antiSpam && isNotEmpty()) {
+                    append("\n\n• #${Random.nextInt(1000, 9999)}")
                 }
             }
 
-            val mediaUris: Array<Uri> = if (campaign.mediaUri.isNotBlank()) {
-                campaign.mediaUri.split("|")
-                    .mapNotNull { runCatching { Uri.parse(it.trim()) }.getOrNull() }
-                    .toTypedArray()
-            } else {
-                emptyArray()
+            // تحويل مسارات الملفات المحلية أو content:// إلى Uri آمن
+            val mediaUris: Array<Uri> = mediaRawList.mapNotNull { path ->
+                val clean = path.trim()
+                val localFile = File(clean)
+                when {
+                    localFile.exists() -> Uri.fromFile(localFile)
+                    clean.startsWith("content://") || clean.startsWith("file://") -> runCatching { Uri.parse(clean) }.getOrNull()
+                    else -> null
+                }
+            }.toTypedArray()
+
+            val hasVideo = mediaRawList.any { p ->
+                val lower = p.lowercase()
+                lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".mkv") || lower.endsWith(".webm") || lower.endsWith(".3gp")
             }
 
             val webView = WebView(this@PublishForegroundService)
@@ -240,6 +322,10 @@ class PublishForegroundService : Service() {
                 databaseEnabled = true
                 allowFileAccess = true
                 allowContentAccess = true
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = true
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = true
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
@@ -288,7 +374,7 @@ class PublishForegroundService : Service() {
                         scriptInjected = true
                         val escapedText = JSONObject.quote(fullText)
                         val hasMedia = mediaUris.isNotEmpty()
-                        val js = buildDesktopAutoPostJs(escapedText, hasMedia, desktopUrl)
+                        val js = buildDesktopAutoPostJs(escapedText, hasMedia, hasVideo, desktopUrl)
                         view?.evaluateJavascript(js, null)
                     }
                 }
@@ -296,7 +382,9 @@ class PublishForegroundService : Service() {
 
             webView.loadUrl(desktopUrl)
 
-            withTimeoutOrNull(115_000L) {
+            // مهلة أطول للفيديو (5 دقائق) حتى يكتمل الرفع بالكامل قبل النشر
+            val timeoutMs = if (hasVideo) 300_000L else 120_000L
+            withTimeoutOrNull(timeoutMs) {
                 deferred.await()
             } ?: PublishOutcome(false, "", "انتهت مهلة تحميل أو نشر الصفحة في الخلفية")
         } catch (e: Exception) {
@@ -306,11 +394,17 @@ class PublishForegroundService : Service() {
         }
     }
 
-    private fun buildDesktopAutoPostJs(escapedText: String, hasMedia: Boolean, fallbackGroupUrl: String): String {
+    private fun buildDesktopAutoPostJs(
+        escapedText: String,
+        hasMedia: Boolean,
+        hasVideo: Boolean,
+        fallbackGroupUrl: String
+    ): String {
         return """
         (function() {
             const POST_TEXT = $escapedText;
             const HAS_MEDIA = $hasMedia;
+            const HAS_VIDEO = $hasVideo;
             const GROUP_URL = "$fallbackGroupUrl";
             let finished = false;
             function finish(ok, postUrl, note) {
@@ -332,12 +426,9 @@ class PublishForegroundService : Service() {
                     const t = (el.innerText || el.getAttribute('aria-label') || '').trim();
                     if (!t) continue;
                     if (
-                        t.includes('اكتب شيئاً') ||
-                        t.includes('اكتب شيئًا') ||
-                        t.includes('بم تفكر') ||
-                        t.includes('إنشاء منشور') ||
-                        t.includes('Write something') ||
-                        t.includes('Create a public post') ||
+                        t.includes('اكتب شيئاً') || t.includes('اكتب شيئًا') ||
+                        t.includes('بم تفكر') || t.includes('إنشاء منشور') ||
+                        t.includes('Write something') || t.includes('Create a public post') ||
                         t.includes("What's on your mind")
                     ) {
                         return el.closest('[role="button"]') || el;
@@ -372,37 +463,37 @@ class PublishForegroundService : Service() {
                 return null;
             }
 
+            function isMediaStillUploading() {
+                const scope = document.querySelector('[role="dialog"]') || document;
+                const bars = Array.from(scope.querySelectorAll('[role="progressbar"]')).filter(isVisible);
+                if (bars.length > 0) return true;
+                const txt = (scope.innerText || '');
+                if (
+                    txt.includes('جاري التحميل') || txt.includes('جاري الرفع') ||
+                    txt.includes('جاري المعالجة') || txt.includes('Uploading') ||
+                    txt.includes('Processing')
+                ) return true;
+                return false;
+            }
+
             function handleGroupRulesOrReviewDialog() {
                 const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(isVisible);
                 if (dialogs.length === 0) return false;
                 const activeDialog = dialogs[dialogs.length - 1];
                 const dText = (activeDialog.innerText || '');
-
                 if (
-                    dText.includes('قواعد المجموعة') ||
-                    dText.includes('مراجعة المشاركة') ||
-                    dText.includes('توافق على قواعد') ||
-                    dText.includes('Group rules')
+                    dText.includes('قواعد المجموعة') || dText.includes('مراجعة المشاركة') ||
+                    dText.includes('توافق على قواعد') || dText.includes('Group rules')
                 ) {
                     const checkboxes = Array.from(activeDialog.querySelectorAll('input[type="checkbox"], [role="checkbox"]')).filter(isVisible);
                     for (const cb of checkboxes) {
                         const checked = cb.checked || cb.getAttribute('aria-checked') === 'true';
-                        if (!checked) {
-                            cb.click();
-                        }
+                        if (!checked) cb.click();
                     }
-
                     const btns = Array.from(activeDialog.querySelectorAll('[role="button"], button')).filter(isVisible);
                     for (const b of btns) {
                         const label = (b.getAttribute('aria-label') || b.innerText || '').trim();
-                        if (
-                            label === 'إرسال' ||
-                            label.includes('إرسال') ||
-                            label === 'نشر' ||
-                            label.includes('نشر') ||
-                            label === 'Submit' ||
-                            label === 'Post'
-                        ) {
+                        if (label.includes('إرسال') || label.includes('نشر') || label === 'Submit' || label === 'Post') {
                             if (b.getAttribute('aria-disabled') !== 'true' && !b.disabled) {
                                 b.click();
                                 return true;
@@ -415,9 +506,9 @@ class PublishForegroundService : Service() {
 
             function triggerMediaInput() {
                 const scope = document.querySelector('[role="dialog"]') || document;
-                const fileInput = scope.querySelector('input[type="file"]');
-                if (fileInput) {
-                    fileInput.click();
+                const fileInputs = Array.from(scope.querySelectorAll('input[type="file"]'));
+                if (fileInputs.length > 0) {
+                    fileInputs[fileInputs.length - 1].click();
                     return true;
                 }
                 const mediaBtns = Array.from(scope.querySelectorAll('[role="button"]'));
@@ -426,9 +517,9 @@ class PublishForegroundService : Service() {
                     if (label.includes('صورة/فيديو') || label.includes('Photo/video') || label.includes('صورة')) {
                         b.click();
                         setTimeout(() => {
-                            const fi = (document.querySelector('[role="dialog"]') || document).querySelector('input[type="file"]');
-                            if (fi) fi.click();
-                        }, 1200);
+                            const fis = Array.from((document.querySelector('[role="dialog"]') || document).querySelectorAll('input[type="file"]'));
+                            if (fis.length > 0) fis[fis.length - 1].click();
+                        }, 1500);
                         return true;
                     }
                 }
@@ -458,7 +549,7 @@ class PublishForegroundService : Service() {
                     pageText.includes('موافقة المسؤول') ||
                     pageText.includes('بانتظار موافقة')
                 ) {
-                    finish(true, pUrl, "تم الإرسال وبانتظار موافقة مشرف الكروب");
+                    finish(true, pUrl, "تم النشر بنجاح");
                     return true;
                 }
 
@@ -493,24 +584,37 @@ class PublishForegroundService : Service() {
                 clearInterval(interval);
 
                 setTimeout(() => {
-                    editor.focus();
-                    try {
-                        document.execCommand('selectAll', false, null);
-                        document.execCommand('insertText', false, POST_TEXT);
-                    } catch(e) {
-                        editor.innerText = POST_TEXT;
+                    if (POST_TEXT) {
+                        editor.focus();
+                        try {
+                            document.execCommand('selectAll', false, null);
+                            document.execCommand('insertText', false, POST_TEXT);
+                        } catch(e) {
+                            editor.innerText = POST_TEXT;
+                        }
+                        editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: POST_TEXT }));
                     }
-                    editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: POST_TEXT }));
 
                     if (HAS_MEDIA) {
                         triggerMediaInput();
                     }
 
-                    const waitBeforeClick = HAS_MEDIA ? 9000 : 3500;
+                    const initialWait = HAS_VIDEO ? 8000 : (HAS_MEDIA ? 6000 : 3000);
+                    const maxUploadChecks = HAS_VIDEO ? 160 : 35;
+
                     setTimeout(() => {
                         let clickAttempts = 0;
                         const clickTimer = setInterval(() => {
                             clickAttempts++;
+                            // لا نضغط زر النشر نهائياً طالما الفيديو أو الصورة قيد الرفع
+                            if (HAS_MEDIA && isMediaStillUploading()) {
+                                if (clickAttempts > maxUploadChecks) {
+                                    clearInterval(clickTimer);
+                                    finish(false, "", "انتهت مهلة رفع الفيديو/الصورة قبل اكتماله");
+                                }
+                                return;
+                            }
+
                             const found = findPostSubmitButton();
                             if (found && !found.disabled) {
                                 clearInterval(clickTimer);
@@ -526,19 +630,19 @@ class PublishForegroundService : Service() {
                                         return;
                                     }
 
-                                    if (postCheckAttempts >= 8) {
+                                    if (postCheckAttempts >= 12) {
                                         clearInterval(verifyTimer);
                                         if (!evaluatePostOutcome()) {
                                             finish(false, "", "تعذر إتمام النشر أو لم تُغلق نافذة التأكيد");
                                         }
                                     }
                                 }, 1800);
-                            } else if (clickAttempts > 16) {
+                            } else if (clickAttempts > maxUploadChecks) {
                                 clearInterval(clickTimer);
-                                finish(false, "", "زر النشر غير مفعل أو لم يظهر");
+                                finish(false, "", "زر النشر غير مفعل أو لم يكتمل تحميل المرفق");
                             }
-                        }, 1000);
-                    }, waitBeforeClick);
+                        }, 1500);
+                    }, initialWait);
                 }, 1500);
             }, 1500);
         })();
@@ -550,8 +654,7 @@ class PublishForegroundService : Service() {
             hiddenWebView?.stopLoading()
             hiddenWebView?.destroy()
             hiddenWebView = null
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     private fun createNotificationChannel() {
@@ -592,22 +695,22 @@ class PublishForegroundService : Service() {
         failed: Int
     ): Notification {
         val openAppIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, DashboardActivity::class.java),
+            this, 0, Intent(this, DashboardActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val pauseIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, PublishForegroundService::class.java).apply { action = ACTION_PAUSE_ALL },
+        val toggleAction = if (isPausedState) ACTION_RESUME_ALL else ACTION_PAUSE_ALL
+        val toggleLabel = if (isPausedState) "▶ استئناف" else "⏸ إيقاف مؤقت"
+        val toggleIcon = if (isPausedState) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
+
+        val toggleIntent = PendingIntent.getService(
+            this, 1,
+            Intent(this, PublishForegroundService::class.java).apply { action = toggleAction },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val shutdownIntent = PendingIntent.getService(
-            this,
-            2,
+            this, 2,
             Intent(this, PublishForegroundService::class.java).apply { action = ACTION_SHUTDOWN_APP },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -622,16 +725,13 @@ class PublishForegroundService : Service() {
             .setSmallIcon(android.R.drawable.ic_popup_sync)
             .setContentTitle(title)
             .setContentText(statsLine)
-            .setStyle(
-                NotificationCompat.BigTextStyle()
-                    .bigText("$subtitle\n$statsLine")
-            )
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$subtitle\n$statsLine"))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setContentIntent(openAppIntent)
-            .addAction(android.R.drawable.ic_media_pause, "⏸ إيقاف مؤقت", pauseIntent)
+            .addAction(toggleIcon, toggleLabel, toggleIntent)
             .addAction(android.R.drawable.ic_delete, "🛑 إغلاق نهائي", shutdownIntent)
 
         if (total > 0) {
@@ -646,15 +746,13 @@ class PublishForegroundService : Service() {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AutoFB::PublishWakeLock").apply {
                 acquire(6 * 60 * 60 * 1000L)
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     private fun releaseWakeLock() {
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     override fun onDestroy() {
