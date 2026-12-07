@@ -20,7 +20,6 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.app.NotificationCompat
-import com.autofb.app.R
 import com.autofb.app.core.storage.CampaignItem
 import com.autofb.app.core.storage.CampaignTaskItem
 import com.autofb.app.core.storage.FbAccount
@@ -54,14 +53,21 @@ class PublishForegroundService : Service() {
         db = LocalDbHelper(this)
         createNotificationChannel()
         acquireWakeLock()
-        startForeground(NOTIF_ID, buildLiveNotification("جاهز للنشر بالخلفية", "بانتظار بدء المهام...", 0, 0, 0, 0))
+        startForeground(
+            NOTIF_ID,
+            buildLiveNotification("جاهز للنشر بالخلفية", "بانتظار بدء المهام...", 0, 0, 0, 0)
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_PAUSE_ALL -> {
                 db.pauseAllCampaigns()
-                updateNotification("⏸ تم إيقاف الحملات مؤقتاً", "اضغط استئناف من التطبيق للمتابعة", 0, 0, 0, 0)
+                updateNotification(
+                    "⏸ تم إيقاف الحملات مؤقتاً",
+                    "اضغط استئناف من التطبيق للمتابعة",
+                    0, 0, 0, 0
+                )
                 return START_NOT_STICKY
             }
             ACTION_STOP_ALL -> {
@@ -270,7 +276,9 @@ class PublishForegroundService : Service() {
                     val currentUrl = url ?: ""
                     if (currentUrl.contains("/login") || currentUrl.contains("checkpoint")) {
                         if (!deferred.isCompleted) {
-                            deferred.complete(PublishOutcome(false, "", "انتهت جلسة الحساب أو يطلب تحقق أمان (Checkpoint)"))
+                            deferred.complete(
+                                PublishOutcome(false, "", "انتهت جلسة الحساب أو يطلب تحقق أمان (Checkpoint)")
+                            )
                         }
                         return
                     }
@@ -286,7 +294,7 @@ class PublishForegroundService : Service() {
 
             webView.loadUrl(desktopUrl)
 
-            withTimeoutOrNull(95_000L) {
+            withTimeoutOrNull(115_000L) {
                 deferred.await()
             } ?: PublishOutcome(false, "", "انتهت مهلة تحميل أو نشر الصفحة في الخلفية")
         } catch (e: Exception) {
@@ -323,6 +331,7 @@ class PublishForegroundService : Service() {
                     if (!t) continue;
                     if (
                         t.includes('اكتب شيئاً') ||
+                        t.includes('اكتب شيئًا') ||
                         t.includes('بم تفكر') ||
                         t.includes('إنشاء منشور') ||
                         t.includes('Write something') ||
@@ -350,12 +359,56 @@ class PublishForegroundService : Service() {
                     if (!isVisible(b)) continue;
                     const aria = (b.getAttribute('aria-label') || '').trim();
                     const txt = (b.innerText || '').trim();
-                    if (aria === 'نشر' || aria === 'Post' || txt === 'نشر' || txt === 'Post') {
+                    if (
+                        aria === 'نشر' || aria === 'Post' || aria === 'إنشاء منشور' ||
+                        txt === 'نشر' || txt === 'Post' || txt === 'إنشاء منشور'
+                    ) {
                         if (b.getAttribute('aria-disabled') === 'true' || b.disabled) return { btn: b, disabled: true };
                         return { btn: b, disabled: false };
                     }
                 }
                 return null;
+            }
+
+            function handleGroupRulesOrReviewDialog() {
+                const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(isVisible);
+                if (dialogs.length === 0) return false;
+                const activeDialog = dialogs[dialogs.length - 1];
+                const dText = (activeDialog.innerText || '');
+
+                if (
+                    dText.includes('قواعد المجموعة') ||
+                    dText.includes('مراجعة المشاركة') ||
+                    dText.includes('توافق على قواعد') ||
+                    dText.includes('Group rules')
+                ) {
+                    const checkboxes = Array.from(activeDialog.querySelectorAll('input[type="checkbox"], [role="checkbox"]')).filter(isVisible);
+                    for (const cb of checkboxes) {
+                        const checked = cb.checked || cb.getAttribute('aria-checked') === 'true';
+                        if (!checked) {
+                            cb.click();
+                        }
+                    }
+
+                    const btns = Array.from(activeDialog.querySelectorAll('[role="button"], button')).filter(isVisible);
+                    for (const b of btns) {
+                        const label = (b.getAttribute('aria-label') || b.innerText || '').trim();
+                        if (
+                            label === 'إرسال' ||
+                            label.includes('إرسال') ||
+                            label === 'نشر' ||
+                            label.includes('نشر') ||
+                            label === 'Submit' ||
+                            label === 'Post'
+                        ) {
+                            if (b.getAttribute('aria-disabled') !== 'true' && !b.disabled) {
+                                b.click();
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
             }
 
             function triggerMediaInput() {
@@ -391,10 +444,33 @@ class PublishForegroundService : Service() {
                 return GROUP_URL;
             }
 
+            function evaluatePostOutcome() {
+                const pageText = document.body ? document.body.innerText : '';
+                const dialogStillOpen = Array.from(document.querySelectorAll('[role="dialog"] [role="textbox"]')).some(isVisible);
+                const pUrl = extractPublishedPostUrl();
+
+                if (
+                    pageText.includes('منشورك في الانتظار') ||
+                    pageText.includes('تم إرسال منشورك') ||
+                    pageText.includes('pending approval') ||
+                    pageText.includes('موافقة المسؤول') ||
+                    pageText.includes('بانتظار موافقة')
+                ) {
+                    finish(true, pUrl, "تم الإرسال وبانتظار موافقة مشرف الكروب");
+                    return true;
+                }
+
+                if (!dialogStillOpen) {
+                    finish(true, pUrl, "تم النشر بنجاح");
+                    return true;
+                }
+                return false;
+            }
+
             let stepTries = 0;
             const interval = setInterval(() => {
                 stepTries++;
-                if (stepTries > 28) {
+                if (stepTries > 34) {
                     clearInterval(interval);
                     const bodyTxt = document.body ? document.body.innerText : '';
                     if (bodyTxt.includes('انضمام إلى المجموعة') || bodyTxt.includes('Join group')) {
@@ -438,20 +514,24 @@ class PublishForegroundService : Service() {
                                 clearInterval(clickTimer);
                                 found.btn.click();
 
-                                setTimeout(() => {
-                                    const dialogStillOpen = document.querySelector('[role="dialog"] [role="textbox"]');
-                                    const pageText = document.body ? document.body.innerText : '';
-                                    if (pageText.includes('تم إرسال منشورك') || pageText.includes('pending approval') || pageText.includes('موافقة المسؤول')) {
-                                        const pUrl = extractPublishedPostUrl();
-                                        finish(true, pUrl, "تم الإرسال وبانتظار موافقة مشرف الكروب");
-                                    } else if (!dialogStillOpen) {
-                                        const pUrl = extractPublishedPostUrl();
-                                        finish(true, pUrl, "تم النشر بنجاح");
-                                    } else {
-                                        finish(false, "", "تعذر إتمام النشر بعد الضغط على زر النشر");
+                                let postCheckAttempts = 0;
+                                const verifyTimer = setInterval(() => {
+                                    postCheckAttempts++;
+                                    handleGroupRulesOrReviewDialog();
+
+                                    if (evaluatePostOutcome()) {
+                                        clearInterval(verifyTimer);
+                                        return;
                                     }
-                                }, 8500);
-                            } else if (clickAttempts > 15) {
+
+                                    if (postCheckAttempts >= 8) {
+                                        clearInterval(verifyTimer);
+                                        if (!evaluatePostOutcome()) {
+                                            finish(false, "", "تعذر إتمام النشر أو لم تُغلق نافذة التأكيد");
+                                        }
+                                    }
+                                }, 1800);
+                            } else if (clickAttempts > 16) {
                                 clearInterval(clickTimer);
                                 finish(false, "", "زر النشر غير مفعل أو لم يظهر");
                             }
