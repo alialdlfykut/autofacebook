@@ -51,18 +51,20 @@ class AccountsActivity : AppCompatActivity() {
 
         for (acc in list) {
             val card = MaterialCardView(this).apply {
-                radius = 36f
-                cardElevation = 3f
+                radius = 40f
+                cardElevation = 4f
+                strokeWidth = 2
+                strokeColor = ContextCompat.getColor(context, R.color.card_stroke)
                 setCardBackgroundColor(ContextCompat.getColor(context, R.color.card_bg))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = 20 }
+                ).apply { bottomMargin = 22 }
             }
 
             val box = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(36, 30, 36, 30)
+                setPadding(38, 32, 38, 32)
             }
 
             val tvName = TextView(this).apply {
@@ -72,10 +74,10 @@ class AccountsActivity : AppCompatActivity() {
                 setTypeface(null, android.graphics.Typeface.BOLD)
             }
             val tvId = TextView(this).apply {
-                text = "المعرّف: ${acc.fbUid} | الحالة: 🟢 نشط"
+                text = "المعرّف: ${acc.fbUid}  •  🟢 جلسة نشطة"
                 textSize = 13f
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                setPadding(0, 8, 0, 16)
+                setPadding(0, 8, 0, 18)
             }
 
             val actionsRow = LinearLayout(this).apply {
@@ -84,6 +86,8 @@ class AccountsActivity : AppCompatActivity() {
 
             val btnOpenAccount = MaterialButton(this).apply {
                 text = "🌐 فتح الحساب"
+                cornerRadius = 28
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener {
                     val i = Intent(this@AccountsActivity, FbBrowserActivity::class.java).apply {
                         putExtra("account_id", acc.id)
@@ -95,10 +99,13 @@ class AccountsActivity : AppCompatActivity() {
 
             val btnDel = MaterialButton(this).apply {
                 text = "🗑 حذف"
+                cornerRadius = 28
+                setBackgroundColor(ContextCompat.getColor(context, R.color.danger))
+                setTextColor(ContextCompat.getColor(context, R.color.white))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginStart = 16 }
+                ).apply { marginStart = 14 }
                 setOnClickListener {
                     db.deleteAccount(acc.id)
                     renderAccounts()
