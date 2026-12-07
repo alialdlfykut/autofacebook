@@ -28,11 +28,12 @@ import com.autofb.app.ui.dashboard.DashboardActivity
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.random.Random
 
 class PublishForegroundService : Service() {
 
     companion object {
-        const val CHANNEL_ID = "autofb_live_publish_channel"
+        const val CHANNEL_ID = "autofb_live_publish_channel_v2"
         const val NOTIF_ID = 7077
         const val ACTION_STOP_ALL = "com.autofb.app.ACTION_STOP_ALL"
         const val ACTION_PAUSE_ALL = "com.autofb.app.ACTION_PAUSE_ALL"
@@ -55,7 +56,7 @@ class PublishForegroundService : Service() {
         acquireWakeLock()
         startForeground(
             NOTIF_ID,
-            buildLiveNotification("جاهز للنشر بالخلفية", "بانتظار بدء المهام...", 0, 0, 0, 0)
+            buildLiveNotification("اوتو فيسبوك • النشر بالخلفية", "جاري تهيئة المهام...", 0, 0, 0, 0)
         )
     }
 
@@ -65,7 +66,7 @@ class PublishForegroundService : Service() {
                 db.pauseAllCampaigns()
                 updateNotification(
                     "⏸ تم إيقاف الحملات مؤقتاً",
-                    "اضغط استئناف من التطبيق للمتابعة",
+                    "اضغط لفتح التطبيق واستئناف النشر",
                     0, 0, 0, 0
                 )
                 return START_NOT_STICKY
@@ -156,12 +157,13 @@ class PublishForegroundService : Service() {
 
                 if (db.getNextPendingTask() == null) continue
 
+                val jitterMs = Random.nextLong(-10_000L, 15_000L)
                 if (campaign.cooldownEvery > 0 && completedInSession % campaign.cooldownEvery == 0) {
-                    val coolMs = campaign.cooldownMinutes.coerceAtLeast(1) * 60_000L
+                    val coolMs = (campaign.cooldownMinutes.coerceAtLeast(1) * 60_000L + jitterMs).coerceAtLeast(15_000L)
                     refreshCampaignNotification(campaign.id, "⏳ استراحة أمان لمدة ${campaign.cooldownMinutes} دقيقة...")
                     delay(coolMs)
                 } else {
-                    val waitMs = campaign.intervalMinutes.coerceAtLeast(1) * 60_000L
+                    val waitMs = (campaign.intervalMinutes.coerceAtLeast(1) * 60_000L + jitterMs).coerceAtLeast(10_000L)
                     delay(waitMs)
                 }
             }
@@ -557,10 +559,12 @@ class PublishForegroundService : Service() {
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "متابعة النشر التلقائي المباشرة",
-                NotificationManager.IMPORTANCE_LOW
+                NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
                 description = "يعرض عدد المنشورات المنجزة والمتبقية أثناء العمل بالخلفية"
-                setShowBadge(false)
+                setShowBadge(true)
+                enableVibration(false)
+                setSound(null, null)
             }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(channel)
@@ -624,6 +628,8 @@ class PublishForegroundService : Service() {
             )
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setContentIntent(openAppIntent)
             .addAction(android.R.drawable.ic_media_pause, "⏸ إيقاف مؤقت", pauseIntent)
             .addAction(android.R.drawable.ic_delete, "🛑 إغلاق نهائي", shutdownIntent)
