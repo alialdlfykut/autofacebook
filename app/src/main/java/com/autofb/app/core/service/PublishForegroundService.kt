@@ -12,8 +12,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Base64
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -45,6 +47,7 @@ class PublishForegroundService : Service() {
 
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        private const val DIRECT_INJECT_MAX_BYTES = 12L * 1024L * 1024L // 12 ميجا للحقن المباشر
     }
 
     private lateinit var db: LocalDbHelper
@@ -226,6 +229,19 @@ class PublishForegroundService : Service() {
         return (1..length).map { chars[Random.nextInt(chars.length)] }.joinToString("")
     }
 
+    private fun guessMimeType(file: File): String {
+        val ext = file.extension.lowercase()
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when (ext) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "mp4" -> "video/mp4"
+            "mov" -> "video/quicktime"
+            else -> "application/octet-stream"
+        }
+    }
+
     private fun resolvePostContent(campaign: CampaignItem, task: CampaignTaskItem): Triple<String, String, List<String>> {
         if (campaign.postsJson.isNotBlank()) {
             runCatching {
@@ -277,10 +293,6 @@ class PublishForegroundService : Service() {
 
             val (rawText, rawLink, mediaRawList) = resolvePostContent(campaign, task)
 
-            // ترتيب المنشور بأسطر منفصلة تماماً:
-            // السطر 1: العبارة + (اسم المجموعة)
-            // السطر 2: نص المنشور + الرابط
-            // السطر 3: سطر عشوائي (22 حرفاً ورقماً) متغير في كل منشور
             val lines = mutableListOf<String>()
             if (campaign.addGroupName) {
                 val header = if (campaign.groupPrefix.isNotBlank()) {
@@ -301,7 +313,9 @@ class PublishForegroundService : Service() {
             }
             val fullText = lines.joinToString("\n")
 
-            // تجهيز روابط الصور/الفيديو عبر FileProvider لضمان قبولها في WebView
+            val localFiles = mediaRawList.map { File(it.trim()) }.filter { it.exists() && it.length() > 0 }
+            val injectableFiles = localFiles.filter { it.length() <= DIRECT_INJECT_MAX_BYTES }
+
             val mediaUris: Array<Uri> = mediaRawList.mapNotNull { path ->
                 val clean = path.trim()
                 val localFile = File(clean)
@@ -370,6 +384,25 @@ class PublishForegroundService : Service() {
                         deferred.complete(PublishOutcome(ok, postUrl, note))
                     }
                 }
+
+                @JavascriptInterface
+                fun getMediaCount(): Int = injectableFiles.size
+
+                @JavascriptInterface
+                fun getMediaName(index: Int): String =
+                    injectableFiles.getOrNull(index)?.name ?: "media_$index.jpg"
+
+                @JavascriptInterface
+                fun getMediaMime(index: Int): String =
+                    injectableFiles.getOrNull(index)?.let { guessMimeType(it) } ?: "image/jpeg"
+
+                @JavascriptInterface
+                fun getMediaBase64(index: Int): String {
+                    val f = injectableFiles.getOrNull(index) ?: return ""
+                    return runCatching {
+                        Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)
+                    }.getOrDefault("")
+                }
             }, "AndroidBridge")
 
             webView.webViewClient = object : WebViewClient() {
@@ -420,6 +453,8 @@ class PublishForegroundService : Service() {
             const HAS_VIDEO = $hasVideo;
             const GROUP_URL = "$fallbackGroupUrl";
             let finished = false;
+            let outcomeScheduled = false;
+
             function finish(ok, postUrl, note) {
                 if (finished) return;
                 finished = true;
@@ -458,7 +493,6 @@ class PublishForegroundService : Service() {
                 return null;
             }
 
-            // إدخال النص مع الحفاظ الكامل على فواصل الأسطر في محرر فيسبوك
             function insertFormattedText(editor, text) {
                 editor.focus();
                 try {
@@ -470,22 +504,76 @@ class PublishForegroundService : Service() {
                         cancelable: true
                     });
                     editor.dispatchEvent(pasteEvent);
-                    if ((editor.innerText || '').trim().length > 0) return;
-                } catch(e) {}
+                } catch(e) {
+                    document.execCommand('insertText', false, text);
+                }
+            }
 
-                // بديل سطر بسطر في حال لم يستجب حدث اللصق
-                const lines = text.split('\n');
-                lines.forEach((line, idx) => {
-                    try {
-                        if (line.length > 0) {
-                            document.execCommand('insertText', false, line);
-                        }
-                        if (idx < lines.length - 1) {
-                            document.execCommand('insertParagraph', false, null);
-                        }
-                    } catch(e) {}
+            function base64ToFile(b64, filename, mime) {
+                const binStr = atob(b64);
+                const len = binStr.length;
+                const bytes = new Uint8Array(len);
+                for (let i = 0; i < len; i++) {
+                    bytes[i] = binStr.charCodeAt(i);
+                }
+                return new File([bytes], filename, { type: mime });
+            }
+
+            function findDialogMediaInput() {
+                const dialog = document.querySelector('[role="dialog"]') || document;
+                const inputs = Array.from(dialog.querySelectorAll('input[type="file"]'));
+                const mediaInput = inputs.find(i => {
+                    const acc = (i.getAttribute('accept') || '').toLowerCase();
+                    return acc.includes('image') || acc.includes('video');
                 });
-                editor.dispatchEvent(new InputEvent('input', { bubbles: true }));
+                return mediaInput || inputs[inputs.length - 1] || null;
+            }
+
+            function attachMediaFiles(editor) {
+                const count = AndroidBridge.getMediaCount ? AndroidBridge.getMediaCount() : 0;
+                if (count > 0) {
+                    const dt = new DataTransfer();
+                    for (let i = 0; i < count; i++) {
+                        const b64 = AndroidBridge.getMediaBase64(i);
+                        if (!b64) continue;
+                        const name = AndroidBridge.getMediaName(i);
+                        const mime = AndroidBridge.getMediaMime(i);
+                        dt.items.add(base64ToFile(b64, name, mime));
+                    }
+                    if (dt.files.length > 0) {
+                        const fi = findDialogMediaInput();
+                        if (fi) {
+                            fi.files = dt.files;
+                            fi.dispatchEvent(new Event('change', { bubbles: true }));
+                            return true;
+                        }
+                        if (editor) {
+                            editor.focus();
+                            const pasteEvt = new ClipboardEvent('paste', {
+                                clipboardData: dt,
+                                bubbles: true,
+                                cancelable: true
+                            });
+                            editor.dispatchEvent(pasteEvt);
+                            return true;
+                        }
+                    }
+                }
+
+                const dialog = document.querySelector('[role="dialog"]') || document;
+                const mediaBtns = Array.from(dialog.querySelectorAll('[role="button"]'));
+                for (const b of mediaBtns) {
+                    const label = (b.getAttribute('aria-label') || b.innerText || '').trim();
+                    if (label.includes('صورة/فيديو') || label.includes('Photo/video') || label.includes('صورة')) {
+                        b.click();
+                        setTimeout(() => {
+                            const fi = findDialogMediaInput();
+                            if (fi) fi.click();
+                        }, 1500);
+                        return true;
+                    }
+                }
+                return false;
             }
 
             function findPostSubmitButton() {
@@ -559,53 +647,47 @@ class PublishForegroundService : Service() {
                 return false;
             }
 
-            function findDialogMediaInput() {
-                const dialog = document.querySelector('[role="dialog"]') || document;
-                const inputs = Array.from(dialog.querySelectorAll('input[type="file"]'));
-                const mediaInput = inputs.find(i => {
-                    const acc = (i.getAttribute('accept') || '').toLowerCase();
-                    return acc.includes('image') || acc.includes('video');
-                });
-                return mediaInput || inputs[inputs.length - 1] || null;
-            }
-
-            function triggerMediaInput() {
-                const dialog = document.querySelector('[role="dialog"]') || document;
-                const existing = findDialogMediaInput();
-                if (existing) {
-                    existing.click();
-                    return true;
-                }
-                const mediaBtns = Array.from(dialog.querySelectorAll('[role="button"]'));
-                for (const b of mediaBtns) {
-                    const label = (b.getAttribute('aria-label') || b.innerText || '').trim();
-                    if (label.includes('صورة/فيديو') || label.includes('Photo/video') || label.includes('صورة')) {
-                        b.click();
-                        setTimeout(() => {
-                            const fi = findDialogMediaInput();
-                            if (fi) fi.click();
-                        }, 1500);
-                        return true;
+            function cleanPostUrl(rawHref) {
+                try {
+                    const u = new URL(rawHref);
+                    if (u.searchParams.has('multi_permalinks')) {
+                        return u.origin + u.pathname + '?multi_permalinks=' + u.searchParams.get('multi_permalinks');
                     }
+                    return u.origin + u.pathname;
+                } catch(e) {
+                    return rawHref;
                 }
-                return false;
             }
 
             function extractPublishedPostUrl() {
                 const links = Array.from(document.querySelectorAll('a[href*="/posts/"], a[href*="/permalink/"], a[href*="multi_permalinks="]'));
-                for (const a of links) {
-                    const href = a.href || '';
-                    if (href.includes('/groups/') && (href.includes('/posts/') || href.includes('/permalink/') || href.includes('multi_permalinks='))) {
-                        return href.split('?')[0];
+                const validLinks = links.filter(a => {
+                    const h = a.href || '';
+                    return h.includes('/groups/') && (h.includes('/posts/') || h.includes('/permalink/') || h.includes('multi_permalinks='));
+                });
+
+                // الأولوية للرابط الذي يحمل توقيت "الآن" أو "Just now" أو "1 د"
+                for (const a of validLinks) {
+                    const txt = ((a.innerText || '') + ' ' + (a.getAttribute('aria-label') || '')).trim();
+                    if (
+                        txt.includes('الآن') || txt.includes('Just now') ||
+                        txt.includes('منذ لحظات') || txt === '1 د' || txt === '1m' ||
+                        txt.includes('دقيقة')
+                    ) {
+                        return cleanPostUrl(a.href);
                     }
+                }
+
+                if (validLinks.length > 0) {
+                    return cleanPostUrl(validLinks[0].href);
                 }
                 return GROUP_URL;
             }
 
             function evaluatePostOutcome() {
+                if (outcomeScheduled) return true;
                 const pageText = document.body ? document.body.innerText : '';
                 const dialogStillOpen = Array.from(document.querySelectorAll('[role="dialog"] [role="textbox"]')).some(isVisible);
-                const pUrl = extractPublishedPostUrl();
 
                 if (
                     pageText.includes('منشورك في الانتظار') ||
@@ -614,12 +696,17 @@ class PublishForegroundService : Service() {
                     pageText.includes('موافقة المسؤول') ||
                     pageText.includes('بانتظار موافقة')
                 ) {
-                    finish(true, pUrl, "تم النشر بنجاح");
+                    outcomeScheduled = true;
+                    finish(true, extractPublishedPostUrl(), "تم النشر بنجاح (بانتظار موافقة المسؤول)");
                     return true;
                 }
 
                 if (!dialogStillOpen) {
-                    finish(true, pUrl, "تم النشر بنجاح");
+                    outcomeScheduled = true;
+                    // انتظار 3 ثوانٍ حتى يظهر المنشور الجديد أعلى المجموعة ونلتقط رابطه المباشر بدقة
+                    setTimeout(() => {
+                        finish(true, extractPublishedPostUrl(), "تم النشر بنجاح");
+                    }, 3000);
                     return true;
                 }
                 return false;
@@ -654,7 +741,7 @@ class PublishForegroundService : Service() {
                     }
 
                     if (HAS_MEDIA) {
-                        setTimeout(() => { triggerMediaInput(); }, 800);
+                        setTimeout(() => { attachMediaFiles(editor); }, 1000);
                     }
 
                     const initialWait = HAS_VIDEO ? 8000 : (HAS_MEDIA ? 5000 : 2500);
@@ -674,10 +761,10 @@ class PublishForegroundService : Service() {
                                     }
                                     return;
                                 }
-                                if (!isMediaPreviewAttached() && clickAttempts < 10) {
+                                if (!isMediaPreviewAttached() && clickAttempts < 12) {
                                     if (!mediaRetried && clickAttempts === 4) {
                                         mediaRetried = true;
-                                        triggerMediaInput();
+                                        attachMediaFiles(editor);
                                     }
                                     return;
                                 }
