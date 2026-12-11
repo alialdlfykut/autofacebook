@@ -5,211 +5,249 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONArray
-import kotlin.random.Random
+import org.json.JSONObject
 
-data class FbAccount(
-    val id: Long,
-    val fbUid: String,
-    val fbName: String,
-    val cookies: String,
-    val status: String,
-    val statusReason: String
-)
-
-data class FbGroup(
-    val id: Long,
+data class FbPageItem(
+    val id: Long = 0,
     val accountId: Long,
-    val groupUrl: String,
-    val groupName: String,
-    val sourceType: String,
-    val isEnabled: Boolean
+    val pageId: String,
+    val pageName: String,
+    val isEnabled: Boolean = false
 )
 
-data class PostDraft(
-    val text: String = "",
-    val linkUrl: String = "",
-    val mediaPaths: MutableList<String> = mutableListOf(),
-    val assignedAccountId: Long = 0L
+data class FbAccountItem(
+    val id: Long = 0,
+    val fbUserId: String,
+    val name: String,
+    val note: String = "",
+    val cookies: String,
+    val status: String = "ready", // ready | needs_update
+    val errorReason: String = "",
+    val publishPersonal: Boolean = true,
+    val pages: List<FbPageItem> = emptyList()
+)
+
+data class FbGroupItem(
+    val id: Long = 0,
+    val groupId: String,
+    val name: String,
+    val url: String,
+    val category: String = "عام",
+    val isSelected: Boolean = true
 )
 
 data class CampaignItem(
-    val id: Long,
-    val name: String,
+    val id: Long = 0,
+    val title: String,
     val postText: String,
-    val linkUrl: String,
-    val mediaUri: String,
-    val intervalMinutes: Int,
-    val cooldownEvery: Int,
-    val cooldownMinutes: Int,
-    val status: String,
-    val totalTasks: Int,
-    val successCount: Int,
-    val failedCount: Int,
-    val intervalMaxMinutes: Int = 0,
-    val addGroupName: Boolean = false,
-    val groupPrefix: String = "",
-    val antiSpam: Boolean = false,
-    val postsJson: String = "",
-    val postMode: String = "single"
+    val mediaPaths: String = "[]",
+    val intervalSeconds: Int = 30,
+    val status: String = "idle",
+    val successCount: Int = 0,
+    val failCount: Int = 0,
+    val createdAt: String = ""
 )
 
-data class CampaignTaskItem(
-    val id: Long,
-    val campaignId: Long,
-    val assignedAccountId: Long,
-    val groupUrl: String,
-    val groupName: String,
-    val postIndex: Int = 0
-)
+class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
-data class CampaignTaskDetail(
-    val id: Long,
-    val groupUrl: String,
-    val groupName: String,
-    val status: String,
-    val postUrl: String,
-    val note: String
-)
+    companion object {
+        private const val DB_NAME = "autofb_local.db"
+        private const val DB_VERSION = 4
 
-class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, "autofb_local.db", null, 2) {
+        @Volatile
+        private var instance: LocalDbHelper? = null
+
+        fun getInstance(context: Context): LocalDbHelper {
+            return instance ?: synchronized(this) {
+                instance ?: LocalDbHelper(context.applicationContext).also { instance = it }
+            }
+        }
+    }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""
             CREATE TABLE IF NOT EXISTS accounts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                fb_uid TEXT UNIQUE NOT NULL,
-                fb_name TEXT NOT NULL,
+                fb_user_id TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                note TEXT DEFAULT '',
                 cookies TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'active',
-                status_reason TEXT DEFAULT '',
-                created_at INTEGER NOT NULL
+                status TEXT DEFAULT 'ready',
+                error_reason TEXT DEFAULT '',
+                publish_personal INTEGER DEFAULT 1
+            )
+        """)
+
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS account_pages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER NOT NULL,
+                page_id TEXT NOT NULL,
+                page_name TEXT NOT NULL,
+                is_enabled INTEGER DEFAULT 0,
+                UNIQUE(account_id, page_id),
+                FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
             )
         """)
 
         db.execSQL("""
             CREATE TABLE IF NOT EXISTS groups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                account_id INTEGER DEFAULT 0,
-                group_url TEXT NOT NULL,
-                group_name TEXT NOT NULL,
-                source_type TEXT NOT NULL DEFAULT 'account',
-                is_enabled INTEGER NOT NULL DEFAULT 1,
-                created_at INTEGER NOT NULL,
-                UNIQUE(group_url, source_type)
+                group_id TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                category TEXT DEFAULT 'عام',
+                is_selected INTEGER DEFAULT 1
             )
         """)
 
         db.execSQL("""
             CREATE TABLE IF NOT EXISTS campaigns (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                content_type TEXT NOT NULL,
-                post_text TEXT DEFAULT '',
-                link_url TEXT DEFAULT '',
-                media_uri TEXT DEFAULT '',
-                account_ids TEXT NOT NULL,
-                batch_size INTEGER NOT NULL DEFAULT 5,
-                interval_minutes INTEGER NOT NULL DEFAULT 5,
-                interval_max_minutes INTEGER NOT NULL DEFAULT 5,
-                cooldown_every INTEGER NOT NULL DEFAULT 0,
-                cooldown_minutes INTEGER NOT NULL DEFAULT 0,
-                add_group_name INTEGER NOT NULL DEFAULT 0,
-                group_prefix TEXT DEFAULT '',
-                anti_spam INTEGER NOT NULL DEFAULT 0,
-                posts_json TEXT DEFAULT '',
-                post_mode TEXT DEFAULT 'single',
-                status TEXT NOT NULL DEFAULT 'running',
-                total_tasks INTEGER NOT NULL DEFAULT 0,
-                success_count INTEGER NOT NULL DEFAULT 0,
-                failed_count INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL
+                title TEXT NOT NULL,
+                post_text TEXT NOT NULL,
+                media_paths TEXT DEFAULT '[]',
+                interval_seconds INTEGER DEFAULT 30,
+                status TEXT DEFAULT 'idle',
+                success_count INTEGER DEFAULT 0,
+                fail_count INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT ''
             )
         """)
 
         db.execSQL("""
-            CREATE TABLE IF NOT EXISTS campaign_tasks (
+            CREATE TABLE IF NOT EXISTS publish_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                campaign_id INTEGER NOT NULL,
-                assigned_account_id INTEGER NOT NULL,
-                group_url TEXT NOT NULL,
-                group_name TEXT NOT NULL,
-                post_index INTEGER NOT NULL DEFAULT 0,
-                status TEXT NOT NULL DEFAULT 'pending',
-                post_url TEXT DEFAULT '',
-                note TEXT DEFAULT '',
-                executed_at INTEGER DEFAULT 0
-            )
-        """)
-
-        db.execSQL("""
-            CREATE TABLE IF NOT EXISTS error_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                campaign_id INTEGER DEFAULT 0,
                 account_name TEXT DEFAULT '',
-                campaign_name TEXT DEFAULT '',
+                identity_name TEXT DEFAULT '',
                 group_name TEXT DEFAULT '',
-                reason TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                status TEXT DEFAULT '',
+                message TEXT DEFAULT '',
+                created_at TEXT DEFAULT ''
             )
         """)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion < 2) {
-            val alters = listOf(
-                "ALTER TABLE campaigns ADD COLUMN interval_max_minutes INTEGER NOT NULL DEFAULT 0",
-                "ALTER TABLE campaigns ADD COLUMN add_group_name INTEGER NOT NULL DEFAULT 0",
-                "ALTER TABLE campaigns ADD COLUMN group_prefix TEXT DEFAULT ''",
-                "ALTER TABLE campaigns ADD COLUMN anti_spam INTEGER NOT NULL DEFAULT 0",
-                "ALTER TABLE campaigns ADD COLUMN posts_json TEXT DEFAULT ''",
-                "ALTER TABLE campaigns ADD COLUMN post_mode TEXT DEFAULT 'single'",
-                "ALTER TABLE campaign_tasks ADD COLUMN post_index INTEGER NOT NULL DEFAULT 0"
-            )
-            alters.forEach { sql -> runCatching { db.execSQL(sql) } }
-        }
+        onCreate(db)
+        try {
+            db.execSQL("ALTER TABLE accounts ADD COLUMN note TEXT DEFAULT ''")
+        } catch (_: Exception) { }
+        try {
+            db.execSQL("ALTER TABLE accounts ADD COLUMN status TEXT DEFAULT 'ready'")
+        } catch (_: Exception) { }
+        try {
+            db.execSQL("ALTER TABLE accounts ADD COLUMN error_reason TEXT DEFAULT ''")
+        } catch (_: Exception) { }
+        try {
+            db.execSQL("ALTER TABLE accounts ADD COLUMN publish_personal INTEGER DEFAULT 1")
+        } catch (_: Exception) { }
     }
 
-    // إصلاح جذري: تحديث الحساب في مكانه دون تغيير رقم الـ id
-    fun upsertAccount(fbUid: String, fbName: String, cookies: String) {
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.setForeignKeyConstraintsEnabled(true)
+    }
+
+    // ==================== Accounts & Pages ====================
+
+    fun upsertAccount(
+        fbUserId: String,
+        name: String,
+        cookies: String,
+        note: String? = null
+    ): Long {
         val db = writableDatabase
-        var existingId = -1L
-        db.rawQuery("SELECT id FROM accounts WHERE fb_uid = ?", arrayOf(fbUid)).use { c ->
-            if (c.moveToFirst()) existingId = c.getLong(0)
-        }
+        val existing = getAccountByFbId(fbUserId)
         val cv = ContentValues().apply {
-            put("fb_uid", fbUid)
-            put("fb_name", fbName)
+            put("fb_user_id", fbUserId)
+            put("name", name)
             put("cookies", cookies)
-            put("status", "active")
-            put("status_reason", "")
+            put("status", "ready")
+            put("error_reason", "")
+            if (note != null) {
+                put("note", note)
+            } else if (existing == null) {
+                put("note", "")
+            }
         }
-        if (existingId != -1L) {
-            db.update("accounts", cv, "id = ?", arrayOf(existingId.toString()))
+        return if (existing != null) {
+            db.update("accounts", cv, "id = ?", arrayOf(existing.id.toString()))
+            existing.id
         } else {
-            cv.put("created_at", System.currentTimeMillis())
+            cv.put("publish_personal", 1)
             db.insert("accounts", null, cv)
         }
     }
 
-    fun markAccountExpired(id: Long, reason: String) {
-        val cv = ContentValues().apply {
-            put("status", "expired")
-            put("status_reason", reason)
-        }
-        writableDatabase.update("accounts", cv, "id = ?", arrayOf(id.toString()))
+    fun updateAccountNote(accountId: Long, note: String) {
+        val cv = ContentValues().apply { put("note", note.trim()) }
+        writableDatabase.update("accounts", cv, "id = ?", arrayOf(accountId.toString()))
     }
 
-    fun getAllAccounts(): List<FbAccount> {
-        val list = mutableListOf<FbAccount>()
-        readableDatabase.rawQuery("SELECT * FROM accounts ORDER BY id DESC", null).use { c ->
-            while (c.moveToNext()) {
+    fun setAccountPublishPersonal(accountId: Long, enabled: Boolean) {
+        val cv = ContentValues().apply { put("publish_personal", if (enabled) 1 else 0) }
+        writableDatabase.update("accounts", cv, "id = ?", arrayOf(accountId.toString()))
+    }
+
+    fun setPageEnabled(pageRowId: Long, enabled: Boolean) {
+        val cv = ContentValues().apply { put("is_enabled", if (enabled) 1 else 0) }
+        writableDatabase.update("account_pages", cv, "id = ?", arrayOf(pageRowId.toString()))
+    }
+
+    fun markAccountNeedsUpdate(accountId: Long, reason: String) {
+        val cv = ContentValues().apply {
+            put("status", "needs_update")
+            put("error_reason", reason)
+        }
+        writableDatabase.update("accounts", cv, "id = ?", arrayOf(accountId.toString()))
+    }
+
+    fun replaceAccountPages(accountId: Long, extractedPages: List<Pair<String, String>>) {
+        val db = writableDatabase
+        val oldStates = mutableMapOf<String, Boolean>()
+        db.rawQuery(
+            "SELECT page_id, is_enabled FROM account_pages WHERE account_id = ?",
+            arrayOf(accountId.toString())
+        ).use { cur ->
+            while (cur.moveToNext()) {
+                oldStates[cur.getString(0)] = cur.getInt(1) == 1
+            }
+        }
+
+        db.beginTransaction()
+        try {
+            db.delete("account_pages", "account_id = ?", arrayOf(accountId.toString()))
+            for ((pId, pName) in extractedPages) {
+                val cv = ContentValues().apply {
+                    put("account_id", accountId)
+                    put("page_id", pId)
+                    put("page_name", pName)
+                    put("is_enabled", if (oldStates[pId] == true) 1 else 0)
+                }
+                db.insert("account_pages", null, cv)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getPagesForAccount(accountId: Long): List<FbPageItem> {
+        val list = mutableListOf<FbPageItem>()
+        readableDatabase.rawQuery(
+            "SELECT id, account_id, page_id, page_name, is_enabled FROM account_pages WHERE account_id = ? ORDER BY id ASC",
+            arrayOf(accountId.toString())
+        ).use { cur ->
+            while (cur.moveToNext()) {
                 list.add(
-                    FbAccount(
-                        c.getLong(c.getColumnIndexOrThrow("id")),
-                        c.getString(c.getColumnIndexOrThrow("fb_uid")),
-                        c.getString(c.getColumnIndexOrThrow("fb_name")),
-                        c.getString(c.getColumnIndexOrThrow("cookies")),
-                        c.getString(c.getColumnIndexOrThrow("status")),
-                        c.getString(c.getColumnIndexOrThrow("status_reason"))
+                    FbPageItem(
+                        id = cur.getLong(0),
+                        accountId = cur.getLong(1),
+                        pageId = cur.getString(2),
+                        pageName = cur.getString(3),
+                        isEnabled = cur.getInt(4) == 1
                     )
                 )
             }
@@ -217,52 +255,71 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, "autofb_local.
         return list
     }
 
-    fun getAccountById(id: Long): FbAccount? {
-        readableDatabase.rawQuery("SELECT * FROM accounts WHERE id = ?", arrayOf(id.toString())).use { c ->
-            if (c.moveToFirst()) {
-                return FbAccount(
-                    c.getLong(c.getColumnIndexOrThrow("id")),
-                    c.getString(c.getColumnIndexOrThrow("fb_uid")),
-                    c.getString(c.getColumnIndexOrThrow("fb_name")),
-                    c.getString(c.getColumnIndexOrThrow("cookies")),
-                    c.getString(c.getColumnIndexOrThrow("status")),
-                    c.getString(c.getColumnIndexOrThrow("status_reason"))
+    fun getAccountByFbId(fbUserId: String): FbAccountItem? {
+        readableDatabase.rawQuery(
+            "SELECT id, fb_user_id, name, note, cookies, status, error_reason, publish_personal FROM accounts WHERE fb_user_id = ? LIMIT 1",
+            arrayOf(fbUserId)
+        ).use { cur ->
+            if (cur.moveToFirst()) {
+                val id = cur.getLong(0)
+                return FbAccountItem(
+                    id = id,
+                    fbUserId = cur.getString(1),
+                    name = cur.getString(2),
+                    note = cur.getString(3) ?: "",
+                    cookies = cur.getString(4),
+                    status = cur.getString(5) ?: "ready",
+                    errorReason = cur.getString(6) ?: "",
+                    publishPersonal = cur.getInt(7) == 1,
+                    pages = getPagesForAccount(id)
                 )
             }
         }
         return null
     }
 
-    fun deleteAccount(id: Long) {
-        writableDatabase.delete("groups", "account_id = ?", arrayOf(id.toString()))
-        writableDatabase.delete("accounts", "id = ?", arrayOf(id.toString()))
-    }
-
-    fun addGroup(accountId: Long, url: String, name: String, sourceType: String): Boolean {
-        val cleanUrl = normalizeGroupUrl(url) ?: return false
-        val cv = ContentValues().apply {
-            put("account_id", accountId)
-            put("group_url", cleanUrl)
-            put("group_name", name.ifBlank { cleanUrl }.take(100))
-            put("source_type", sourceType)
-            put("is_enabled", 1)
-            put("created_at", System.currentTimeMillis())
+    fun getAccountById(accountId: Long): FbAccountItem? {
+        readableDatabase.rawQuery(
+            "SELECT id, fb_user_id, name, note, cookies, status, error_reason, publish_personal FROM accounts WHERE id = ? LIMIT 1",
+            arrayOf(accountId.toString())
+        ).use { cur ->
+            if (cur.moveToFirst()) {
+                val id = cur.getLong(0)
+                return FbAccountItem(
+                    id = id,
+                    fbUserId = cur.getString(1),
+                    name = cur.getString(2),
+                    note = cur.getString(3) ?: "",
+                    cookies = cur.getString(4),
+                    status = cur.getString(5) ?: "ready",
+                    errorReason = cur.getString(6) ?: "",
+                    publishPersonal = cur.getInt(7) == 1,
+                    pages = getPagesForAccount(id)
+                )
+            }
         }
-        return writableDatabase.insertWithOnConflict("groups", null, cv, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+        return null
     }
 
-    fun getAllGroups(): List<FbGroup> {
-        val list = mutableListOf<FbGroup>()
-        readableDatabase.rawQuery("SELECT * FROM groups ORDER BY id DESC", null).use { c ->
-            while (c.moveToNext()) {
+    fun getAllAccounts(): List<FbAccountItem> {
+        val list = mutableListOf<FbAccountItem>()
+        readableDatabase.rawQuery(
+            "SELECT id, fb_user_id, name, note, cookies, status, error_reason, publish_personal FROM accounts ORDER BY id ASC",
+            null
+        ).use { cur ->
+            while (cur.moveToNext()) {
+                val id = cur.getLong(0)
                 list.add(
-                    FbGroup(
-                        c.getLong(c.getColumnIndexOrThrow("id")),
-                        c.getLong(c.getColumnIndexOrThrow("account_id")),
-                        c.getString(c.getColumnIndexOrThrow("group_url")),
-                        c.getString(c.getColumnIndexOrThrow("group_name")),
-                        c.getString(c.getColumnIndexOrThrow("source_type")),
-                        c.getInt(c.getColumnIndexOrThrow("is_enabled")) == 1
+                    FbAccountItem(
+                        id = id,
+                        fbUserId = cur.getString(1),
+                        name = cur.getString(2),
+                        note = cur.getString(3) ?: "",
+                        cookies = cur.getString(4),
+                        status = cur.getString(5) ?: "ready",
+                        errorReason = cur.getString(6) ?: "",
+                        publishPersonal = cur.getInt(7) == 1,
+                        pages = getPagesForAccount(id)
                     )
                 )
             }
@@ -270,8 +327,62 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, "autofb_local.
         return list
     }
 
-    fun toggleGroup(id: Long, enabled: Boolean) {
-        val cv = ContentValues().apply { put("is_enabled", if (enabled) 1 else 0) }
+    fun getAccountsCount(): Int {
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM accounts", null).use { cur ->
+            return if (cur.moveToFirst()) cur.getInt(0) else 0
+        }
+    }
+
+    fun deleteAccount(accountId: Long) {
+        val db = writableDatabase
+        db.delete("account_pages", "account_id = ?", arrayOf(accountId.toString()))
+        db.delete("accounts", "id = ?", arrayOf(accountId.toString()))
+    }
+
+    // ==================== Groups ====================
+
+    fun insertOrUpdateGroup(groupId: String, name: String, url: String, category: String = "عام") {
+        val cv = ContentValues().apply {
+            put("group_id", groupId)
+            put("name", name)
+            put("url", url)
+            put("category", category)
+        }
+        val rows = writableDatabase.update("groups", cv, "group_id = ?", arrayOf(groupId))
+        if (rows == 0) {
+            cv.put("is_selected", 1)
+            writableDatabase.insert("groups", null, cv)
+        }
+    }
+
+    fun getAllGroups(): List<FbGroupItem> {
+        val list = mutableListOf<FbGroupItem>()
+        readableDatabase.rawQuery(
+            "SELECT id, group_id, name, url, category, is_selected FROM groups ORDER BY id DESC",
+            null
+        ).use { cur ->
+            while (cur.moveToNext()) {
+                list.add(
+                    FbGroupItem(
+                        id = cur.getLong(0),
+                        groupId = cur.getString(1),
+                        name = cur.getString(2),
+                        url = cur.getString(3),
+                        category = cur.getString(4) ?: "عام",
+                        isSelected = cur.getInt(5) == 1
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun getSelectedGroups(): List<FbGroupItem> {
+        return getAllGroups().filter { it.isSelected }
+    }
+
+    fun setGroupSelected(id: Long, selected: Boolean) {
+        val cv = ContentValues().apply { put("is_selected", if (selected) 1 else 0) }
         writableDatabase.update("groups", cv, "id = ?", arrayOf(id.toString()))
     }
 
@@ -279,195 +390,40 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, "autofb_local.
         writableDatabase.delete("groups", "id = ?", arrayOf(id.toString()))
     }
 
-    fun createCampaignWithTasks(
-        name: String,
-        postText: String,
-        linkUrl: String,
-        mediaUri: String,
-        accounts: List<FbAccount>,
-        groups: List<FbGroup>,
-        batchSize: Int,
-        intervalMinutes: Int,
-        cooldownEvery: Int,
-        cooldownMinutes: Int,
-        intervalMaxMinutes: Int = intervalMinutes,
-        accountSwitchMode: String = "batch",
-        accountLimits: Map<Long, Int> = emptyMap(),
-        postsJson: String = "",
-        postMode: String = "single",
-        addGroupName: Boolean = false,
-        groupPrefix: String = "",
-        antiSpam: Boolean = false
-    ): Long {
-        val db = writableDatabase
-        val accIds = accounts.joinToString(",") { it.id.toString() }
-        val ctype = when {
-            mediaUri.isNotEmpty() -> "media"
-            linkUrl.isNotEmpty() -> "link"
-            else -> "text"
-        }
+    // ==================== Campaigns & Logs ====================
 
-        // حساب المهام وتوزيعها حسب حدود كل حساب ووضع التبديل
-        val validPostIndices = mutableListOf<Int>()
-        val postAccountMap = mutableMapOf<Int, Long>()
-        if (postsJson.isNotBlank()) {
-            runCatching {
-                val arr = JSONArray(postsJson)
-                for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    val t = obj.optString("text", "")
-                    val l = obj.optString("link", "")
-                    val m = obj.optString("media", "")
-                    if (t.isNotBlank() || l.isNotBlank() || m.isNotBlank()) {
-                        validPostIndices.add(i)
-                        postAccountMap[i] = obj.optLong("account_id", 0L)
-                    }
-                }
-            }
-        }
-        if (validPostIndices.isEmpty()) validPostIndices.add(0)
-
-        val usedCount = mutableMapOf<Long, Int>()
-        val tasksToInsert = mutableListOf<Triple<Long, FbGroup, Int>>()
-        var batchCursor = 0
-        var batchCounter = 0
-
-        for (g in groups) {
-            val available = accounts.filter { acc ->
-                val limit = accountLimits[acc.id] ?: 0
-                limit <= 0 || (usedCount[acc.id] ?: 0) < limit
-            }
-            if (available.isEmpty()) break
-
-            val chosenAcc = if (accountSwitchMode == "random") {
-                available[Random.nextInt(available.size)]
-            } else {
-                var acc = accounts[batchCursor % accounts.size]
-                val limit = accountLimits[acc.id] ?: 0
-                if (limit > 0 && (usedCount[acc.id] ?: 0) >= limit) {
-                    acc = available.first()
-                }
-                batchCounter++
-                if (batchCounter >= batchSize.coerceAtLeast(1)) {
-                    batchCounter = 0
-                    batchCursor++
-                }
-                acc
-            }
-
-            usedCount[chosenAcc.id] = (usedCount[chosenAcc.id] ?: 0) + 1
-
-            val chosenPostIdx = when (postMode) {
-                "random_all" -> validPostIndices[Random.nextInt(validPostIndices.size)]
-                "per_account" -> {
-                    val matched = validPostIndices.filter { postAccountMap[it] == chosenAcc.id }
-                    if (matched.isNotEmpty()) matched[Random.nextInt(matched.size)]
-                    else validPostIndices.first()
-                }
-                else -> validPostIndices.first()
-            }
-
-            tasksToInsert.add(Triple(chosenAcc.id, g, chosenPostIdx))
-        }
-
+    fun insertCampaign(title: String, postText: String, mediaPaths: List<String>, intervalSeconds: Int): Long {
+        val arr = JSONArray()
+        mediaPaths.forEach { arr.put(it) }
         val cv = ContentValues().apply {
-            put("name", name)
-            put("content_type", ctype)
+            put("title", title)
             put("post_text", postText)
-            put("link_url", linkUrl)
-            put("media_uri", mediaUri)
-            put("account_ids", accIds)
-            put("batch_size", batchSize)
-            put("interval_minutes", intervalMinutes)
-            put("interval_max_minutes", intervalMaxMinutes.coerceAtLeast(intervalMinutes))
-            put("cooldown_every", cooldownEvery)
-            put("cooldown_minutes", cooldownMinutes)
-            put("add_group_name", if (addGroupName) 1 else 0)
-            put("group_prefix", groupPrefix)
-            put("anti_spam", if (antiSpam) 1 else 0)
-            put("posts_json", postsJson)
-            put("post_mode", postMode)
+            put("media_paths", arr.toString())
+            put("interval_seconds", intervalSeconds)
             put("status", "running")
-            put("total_tasks", tasksToInsert.size)
-            put("created_at", System.currentTimeMillis())
+            put("created_at", System.currentTimeMillis().toString())
         }
-        val campId = db.insert("campaigns", null, cv)
-
-        tasksToInsert.forEach { (accId, g, pIdx) ->
-            val tcv = ContentValues().apply {
-                put("campaign_id", campId)
-                put("assigned_account_id", accId)
-                put("group_url", g.groupUrl)
-                put("group_name", g.groupName)
-                put("post_index", pIdx)
-                put("status", "pending")
-            }
-            db.insert("campaign_tasks", null, tcv)
-        }
-        return campId
-    }
-
-    private fun readCampaignFromCursor(c: android.database.Cursor): CampaignItem {
-        val idxMax = c.getColumnIndex("interval_max_minutes")
-        val idxAddG = c.getColumnIndex("add_group_name")
-        val idxPref = c.getColumnIndex("group_prefix")
-        val idxSpam = c.getColumnIndex("anti_spam")
-        val idxPosts = c.getColumnIndex("posts_json")
-        val idxMode = c.getColumnIndex("post_mode")
-
-        val minInt = c.getInt(c.getColumnIndexOrThrow("interval_minutes"))
-        return CampaignItem(
-            id = c.getLong(c.getColumnIndexOrThrow("id")),
-            name = c.getString(c.getColumnIndexOrThrow("name")),
-            postText = c.getString(c.getColumnIndexOrThrow("post_text")),
-            linkUrl = c.getString(c.getColumnIndexOrThrow("link_url")),
-            mediaUri = c.getString(c.getColumnIndexOrThrow("media_uri")) ?: "",
-            intervalMinutes = minInt,
-            cooldownEvery = c.getInt(c.getColumnIndexOrThrow("cooldown_every")),
-            cooldownMinutes = c.getInt(c.getColumnIndexOrThrow("cooldown_minutes")),
-            status = c.getString(c.getColumnIndexOrThrow("status")),
-            totalTasks = c.getInt(c.getColumnIndexOrThrow("total_tasks")),
-            successCount = c.getInt(c.getColumnIndexOrThrow("success_count")),
-            failedCount = c.getInt(c.getColumnIndexOrThrow("failed_count")),
-            intervalMaxMinutes = if (idxMax >= 0) c.getInt(idxMax).coerceAtLeast(minInt) else minInt,
-            addGroupName = if (idxAddG >= 0) c.getInt(idxAddG) == 1 else false,
-            groupPrefix = if (idxPref >= 0) c.getString(idxPref) ?: "" else "",
-            antiSpam = if (idxSpam >= 0) c.getInt(idxSpam) == 1 else false,
-            postsJson = if (idxPosts >= 0) c.getString(idxPosts) ?: "" else "",
-            postMode = if (idxMode >= 0) c.getString(idxMode) ?: "single" else "single"
-        )
+        return writableDatabase.insert("campaigns", null, cv)
     }
 
     fun getAllCampaigns(): List<CampaignItem> {
         val list = mutableListOf<CampaignItem>()
-        readableDatabase.rawQuery("SELECT * FROM campaigns ORDER BY id DESC", null).use { c ->
-            while (c.moveToNext()) list.add(readCampaignFromCursor(c))
-        }
-        return list
-    }
-
-    fun getCampaignById(id: Long): CampaignItem? {
-        readableDatabase.rawQuery("SELECT * FROM campaigns WHERE id = ?", arrayOf(id.toString())).use { c ->
-            if (c.moveToFirst()) return readCampaignFromCursor(c)
-        }
-        return null
-    }
-
-    fun getTasksForCampaign(campaignId: Long): List<CampaignTaskDetail> {
-        val list = mutableListOf<CampaignTaskDetail>()
         readableDatabase.rawQuery(
-            "SELECT * FROM campaign_tasks WHERE campaign_id = ? ORDER BY id ASC",
-            arrayOf(campaignId.toString())
-        ).use { c ->
-            while (c.moveToNext()) {
+            "SELECT id, title, post_text, media_paths, interval_seconds, status, success_count, fail_count, created_at FROM campaigns ORDER BY id DESC",
+            null
+        ).use { cur ->
+            while (cur.moveToNext()) {
                 list.add(
-                    CampaignTaskDetail(
-                        c.getLong(c.getColumnIndexOrThrow("id")),
-                        c.getString(c.getColumnIndexOrThrow("group_url")),
-                        c.getString(c.getColumnIndexOrThrow("group_name")),
-                        c.getString(c.getColumnIndexOrThrow("status")),
-                        c.getString(c.getColumnIndexOrThrow("post_url")) ?: "",
-                        c.getString(c.getColumnIndexOrThrow("note")) ?: ""
+                    CampaignItem(
+                        id = cur.getLong(0),
+                        title = cur.getString(1),
+                        postText = cur.getString(2),
+                        mediaPaths = cur.getString(3) ?: "[]",
+                        intervalSeconds = cur.getInt(4),
+                        status = cur.getString(5) ?: "idle",
+                        successCount = cur.getInt(6),
+                        failCount = cur.getInt(7),
+                        createdAt = cur.getString(8) ?: ""
                     )
                 )
             }
@@ -475,111 +431,54 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, "autofb_local.
         return list
     }
 
-    fun retryFailedTasks(campaignId: Long): Int {
-        val db = writableDatabase
+    fun updateCampaignProgress(campaignId: Long, status: String, success: Int, fail: Int) {
         val cv = ContentValues().apply {
-            put("status", "pending")
-            put("note", "")
+            put("status", status)
+            put("success_count", success)
+            put("fail_count", fail)
         }
-        val updated = db.update(
-            "campaign_tasks",
-            cv,
-            "campaign_id = ? AND status = 'failed'",
-            arrayOf(campaignId.toString())
-        )
-        if (updated > 0) {
-            db.execSQL(
-                "UPDATE campaigns SET failed_count = MAX(0, failed_count - ?), status = 'running' WHERE id = ?",
-                arrayOf(updated, campaignId)
-            )
-        }
-        return updated
-    }
-
-    fun deleteCampaign(campaignId: Long) {
-        writableDatabase.delete("campaign_tasks", "campaign_id = ?", arrayOf(campaignId.toString()))
-        writableDatabase.delete("campaigns", "id = ?", arrayOf(campaignId.toString()))
-    }
-
-    fun getNextPendingTask(): CampaignTaskItem? {
-        val q = """
-            SELECT t.* FROM campaign_tasks t
-            INNER JOIN campaigns c ON c.id = t.campaign_id
-            WHERE c.status = 'running' AND t.status = 'pending'
-            ORDER BY t.id ASC LIMIT 1
-        """
-        readableDatabase.rawQuery(q, null).use { c ->
-            if (c.moveToFirst()) {
-                val pIdxCol = c.getColumnIndex("post_index")
-                return CampaignTaskItem(
-                    c.getLong(c.getColumnIndexOrThrow("id")),
-                    c.getLong(c.getColumnIndexOrThrow("campaign_id")),
-                    c.getLong(c.getColumnIndexOrThrow("assigned_account_id")),
-                    c.getString(c.getColumnIndexOrThrow("group_url")),
-                    c.getString(c.getColumnIndexOrThrow("group_name")),
-                    if (pIdxCol >= 0) c.getInt(pIdxCol) else 0
-                )
-            }
-        }
-        return null
-    }
-
-    fun updateTaskResult(taskId: Long, campaignId: Long, ok: Boolean, postUrl: String, note: String) {
-        val db = writableDatabase
-        val cv = ContentValues().apply {
-            put("status", if (ok) "success" else "failed")
-            put("post_url", postUrl)
-            put("note", note)
-            put("executed_at", System.currentTimeMillis())
-        }
-        db.update("campaign_tasks", cv, "id = ?", arrayOf(taskId.toString()))
-
-        val col = if (ok) "success_count" else "failed_count"
-        db.execSQL("UPDATE campaigns SET $col = $col + 1 WHERE id = ?", arrayOf(campaignId))
-
-        db.rawQuery(
-            "SELECT COUNT(*) FROM campaign_tasks WHERE campaign_id = ? AND status = 'pending'",
-            arrayOf(campaignId.toString())
-        ).use { cur ->
-            if (cur.moveToFirst() && cur.getInt(0) == 0) {
-                updateCampaignStatus(campaignId, "completed")
-            }
-        }
-    }
-
-    fun updateCampaignStatus(campaignId: Long, status: String) {
-        val cv = ContentValues().apply { put("status", status) }
         writableDatabase.update("campaigns", cv, "id = ?", arrayOf(campaignId.toString()))
     }
 
-    fun pauseAllCampaigns() {
-        val cv = ContentValues().apply { put("status", "paused") }
-        writableDatabase.update("campaigns", cv, "status = 'running'", null)
-    }
-
-    fun resumeAllPausedCampaigns() {
-        val cv = ContentValues().apply { put("status", "running") }
-        writableDatabase.update("campaigns", cv, "status = 'paused'", null)
-    }
-
-    fun logError(accountName: String, campaignName: String, groupName: String, reason: String) {
+    fun addPublishLog(
+        campaignId: Long,
+        accountName: String,
+        identityName: String,
+        groupName: String,
+        status: String,
+        message: String
+    ) {
         val cv = ContentValues().apply {
+            put("campaign_id", campaignId)
             put("account_name", accountName)
-            put("campaign_name", campaignName)
+            put("identity_name", identityName)
             put("group_name", groupName)
-            put("reason", reason)
-            put("created_at", System.currentTimeMillis())
+            put("status", status)
+            put("message", message)
+            put("created_at", System.currentTimeMillis().toString())
         }
-        writableDatabase.insert("error_logs", null, cv)
+        writableDatabase.insert("publish_logs", null, cv)
     }
 
-    companion object {
-        fun normalizeGroupUrl(raw: String): String? {
-            val trimmed = raw.trim()
-            if (!trimmed.contains("/groups/")) return null
-            val part = trimmed.substringAfter("/groups/").substringBefore("/").substringBefore("?").substringBefore("#")
-            if (part.isBlank() || part.lowercase() in listOf("joins", "feed", "discover", "create", "search", "notifications", "category")) return null
-            return "https://m.facebook.com/groups/$part"
+    fun getLogsForCampaign(campaignId: Long): List<JSONObject> {
+        val list = mutableListOf<JSONObject>()
+        readableDatabase.rawQuery(
+            "SELECT account_name, identity_name, group_name, status, message, created_at FROM publish_logs WHERE campaign_id = ? ORDER BY id DESC",
+            arrayOf(campaignId.toString())
+        ).use { cur ->
+            while (cur.moveToNext()) {
+                list.add(
+                    JSONObject().apply {
+                        put("account_name", cur.getString(0))
+                        put("identity_name", cur.getString(1))
+                        put("group_name", cur.getString(2))
+                        put("status", cur.getString(3))
+                        put("message", cur.getString(4))
+                        put("created_at", cur.getString(5))
+                    }
+                )
+            }
         }
+        return list
     }
 }
