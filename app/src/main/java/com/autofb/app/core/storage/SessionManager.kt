@@ -1,59 +1,74 @@
 package com.autofb.app.core.storage
 
-import android.annotation.SuppressLint
 import android.content.Context
-import android.os.Build
+import android.content.SharedPreferences
 import android.provider.Settings
+import org.json.JSONObject
 
-class SessionManager(private val context: Context) {
-    private val prefs = context.getSharedPreferences("autofb_session", Context.MODE_PRIVATE)
+class SessionManager(context: Context) {
 
-    @SuppressLint("HardwareIds")
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences("autofb_session_prefs", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+
+    companion object {
+        const val HARD_MAX_ACCOUNTS = 10
+    }
+
     fun getDeviceId(): String {
-        return Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
-            ?: "unknown_device"
+        var saved = prefs.getString("device_id", "") ?: ""
+        if (saved.isEmpty()) {
+            saved = Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ANDROID_ID)
+                ?: "dev_${System.currentTimeMillis()}"
+            prefs.edit().putString("device_id", saved).apply()
+        }
+        return saved
     }
 
-    fun getDeviceModel(): String {
-        val manufacturer = Build.MANUFACTURER ?: ""
-        val model = Build.MODEL ?: "Android"
-        return if (model.startsWith(manufacturer, ignoreCase = true)) model else "$manufacturer $model".trim()
-    }
-
-    fun saveSession(
+    fun saveActivation(
         code: String,
         customerName: String,
+        planCode: String,
         maxAccounts: Int,
         expiresAt: String,
+        isTrial: Boolean,
         permissionsJson: String
     ) {
+        val cappedMax = if (maxAccounts <= 0) HARD_MAX_ACCOUNTS else maxAccounts.coerceAtMost(HARD_MAX_ACCOUNTS)
         prefs.edit()
-            .putString("code", code)
+            .putString("sub_code", code)
             .putString("customer_name", customerName)
-            .putInt("max_accounts", maxAccounts)
+            .putString("plan_code", planCode)
+            .putInt("max_accounts", cappedMax)
             .putString("expires_at", expiresAt)
+            .putBoolean("is_trial", isTrial)
             .putString("permissions", permissionsJson)
             .apply()
     }
 
-    fun saveAdminContact(contact: String) {
-        prefs.edit().putString("admin_contact", contact).apply()
+    fun getSubscriptionCode(): String = prefs.getString("sub_code", "") ?: ""
+
+    fun getCustomerName(): String = prefs.getString("customer_name", "") ?: ""
+
+    fun getExpiresAt(): String = prefs.getString("expires_at", "") ?: ""
+
+    fun isTrial(): Boolean = prefs.getBoolean("is_trial", false)
+
+    fun getMaxAccounts(): Int {
+        val saved = prefs.getInt("max_accounts", HARD_MAX_ACCOUNTS)
+        return if (saved <= 0) HARD_MAX_ACCOUNTS else saved.coerceAtMost(HARD_MAX_ACCOUNTS)
     }
 
-    fun getCode(): String = prefs.getString("code", "") ?: ""
-    fun getCustomerName(): String = prefs.getString("customer_name", "مشترك") ?: "مشترك"
-    fun getMaxAccounts(): Int = prefs.getInt("max_accounts", 0)
-    fun getExpiresAt(): String = prefs.getString("expires_at", "") ?: ""
-    fun getPermissions(): String = prefs.getString("permissions", "{}") ?: "{}"
-    fun getAdminContact(): String = prefs.getString("admin_contact", "") ?: ""
+    fun hasPermission(key: String): Boolean {
+        return try {
+            val obj = JSONObject(prefs.getString("permissions", "{}") ?: "{}")
+            obj.optBoolean(key, true)
+        } catch (_: Exception) {
+            true
+        }
+    }
 
-    fun clearSession() {
-        prefs.edit()
-            .remove("code")
-            .remove("customer_name")
-            .remove("max_accounts")
-            .remove("expires_at")
-            .remove("permissions")
-            .apply()
+    fun clearActivation() {
+        prefs.edit().clear().apply()
     }
 }
