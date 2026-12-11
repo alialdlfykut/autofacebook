@@ -1,183 +1,366 @@
 package com.autofb.app.features.accounts
 
+import android.app.Activity
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
+import android.text.InputType
 import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
+import androidx.cardview.widget.CardView
 import com.autofb.app.R
+import com.autofb.app.core.storage.FbAccountItem
 import com.autofb.app.core.storage.LocalDbHelper
-import com.google.android.material.button.MaterialButton
-import com.google.android.material.card.MaterialCardView
+import com.autofb.app.core.storage.SessionManager
 
 class AccountsActivity : AppCompatActivity() {
 
     private lateinit var db: LocalDbHelper
-    private lateinit var container: LinearLayout
+    private lateinit var session: SessionManager
+    private lateinit var listContainer: LinearLayout
+    private lateinit var tvCounter: TextView
+    private lateinit var btnAddAccount: Button
+
+    private val loginLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+            if (res.resultCode == Activity.RESULT_OK) {
+                renderAccountsList()
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_accounts)
 
-        db = LocalDbHelper(this)
-        container = findViewById(R.id.llAccountsContainer)
+        db = LocalDbHelper.getInstance(this)
+        session = SessionManager(this)
 
-        findViewById<MaterialButton>(R.id.btnAddAccount).setOnClickListener {
-            showLanguageNoticeDialog()
-        }
-    }
-
-    private fun showLanguageNoticeDialog() {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 36, 48, 24)
-        }
-
-        val headerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val title = TextView(this).apply {
-            text = "⚠️ تنبيه مهم قبل إضافة الحساب"
-            textSize = 18f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-
-        val dialog = AlertDialog.Builder(this).setView(box).create()
-
-        val btnCloseX = TextView(this).apply {
-            text = "✕"
-            textSize = 20f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(ContextCompat.getColor(context, R.color.danger))
-            setPadding(24, 8, 8, 8)
-            setOnClickListener { dialog.dismiss() }
-        }
-
-        val msg = TextView(this).apply {
-            text = "لضمان عمل النشر التلقائي بدون أي مشاكل:\n\n• إذا كان حسابك في فيسبوك باللغة العربية، اجعل التطبيق باللغة العربية.\n• وإذا كان حسابك في فيسبوك باللغة الإنجليزية، اجعل التطبيق باللغة الإنجليزية."
-            textSize = 15f
-            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-            setPadding(0, 24, 0, 32)
-        }
-
-        val btnContinue = MaterialButton(this).apply {
-            text = "فهمت • متابعة لتسجيل الدخول"
-            cornerRadius = 28
-            setOnClickListener {
-                dialog.dismiss()
-                startActivity(Intent(this@AccountsActivity, FbLoginActivity::class.java))
-            }
-        }
-
-        headerRow.addView(title)
-        headerRow.addView(btnCloseX)
-        box.addView(headerRow)
-        box.addView(msg)
-        box.addView(btnContinue)
-
-        dialog.show()
+        buildDynamicUiIfNeeded()
+        renderAccountsList()
     }
 
     override fun onResume() {
         super.onResume()
-        renderAccounts()
+        renderAccountsList()
     }
 
-    private fun renderAccounts() {
-        val list = db.getAllAccounts()
-        container.removeAllViews()
+    private fun buildDynamicUiIfNeeded() {
+        val root = findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as? LinearLayout
+        if (root != null) {
+            root.removeAllViews()
+            root.orientation = LinearLayout.VERTICAL
+            root.setPadding(28, 28, 28, 28)
 
-        if (list.isEmpty()) {
-            val empty = TextView(this).apply {
-                text = "لا توجد حسابات فيسبوك مضافة بعد.\nاضغط الزر أعلاه لتسجيل الدخول."
-                gravity = Gravity.CENTER
-                setPadding(0, 60, 0, 0)
-                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            val header = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
             }
-            container.addView(empty)
+
+            tvCounter = TextView(this).apply {
+                textSize = 16f
+                setTextColor(Color.parseColor("#1E293B"))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            btnAddAccount = Button(this).apply {
+                text = "➕ إضافة حساب"
+                setBackgroundColor(Color.parseColor("#1877F2"))
+                setTextColor(Color.WHITE)
+                setOnClickListener { onAddAccountClicked() }
+            }
+
+            header.addView(tvCounter)
+            header.addView(btnAddAccount)
+            root.addView(header)
+
+            val subHint = TextView(this).apply {
+                text = "💤 جميع الحسابات محفوظة بوضع خامل ولا تُفتح إلا وقت دورها في النشر"
+                textSize = 12f
+                setTextColor(Color.parseColor("#64748B"))
+                setPadding(0, 10, 0, 18)
+            }
+            root.addView(subHint)
+
+            val scroll = ScrollView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            listContainer = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            scroll.addView(listContainer)
+            root.addView(scroll)
+        }
+    }
+
+    private fun onAddAccountClicked(targetAccount: FbAccountItem? = null) {
+        val maxAcc = session.getMaxAccounts().coerceAtMost(10)
+        val currentCount = db.getAccountsCount()
+
+        if (targetAccount == null && currentCount >= maxAcc) {
+            Toast.makeText(
+                this,
+                "وصلت للحد الأقصى المسموح ($maxAcc حسابات). احذف حساباً لإضافة غيره.",
+                Toast.LENGTH_LONG
+            ).show()
             return
         }
 
-        for (acc in list) {
-            val card = MaterialCardView(this).apply {
-                radius = 40f
+        val options = arrayOf(
+            "🔐 تسجيل الدخول بالإيميل وكلمة المرور",
+            "🍪 تسجيل الدخول بلصق الكوكيز (JSON أو نصي)"
+        )
+        val dialogTitle = if (targetAccount != null) {
+            "تحديث جلسة: ${targetAccount.name}"
+        } else {
+            "اختر طريقة إضافة الحساب (${currentCount + 1}/$maxAcc)"
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(dialogTitle)
+            .setItems(options) { _, which ->
+                if (which == 0) {
+                    val intent = Intent(this, FbLoginActivity::class.java).apply {
+                        putExtra(FbLoginActivity.EXTRA_MODE, "login")
+                        if (targetAccount != null) {
+                            putExtra(FbLoginActivity.EXTRA_ACCOUNT_ID, targetAccount.id)
+                            putExtra(FbLoginActivity.EXTRA_NOTE, targetAccount.note)
+                        }
+                    }
+                    loginLauncher.launch(intent)
+                } else {
+                    showPasteCookiesDialog(targetAccount)
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showPasteCookiesDialog(targetAccount: FbAccountItem?) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 20, 36, 10)
+        }
+
+        val etCookies = EditText(this).apply {
+            hint = "الصق الكوكيز هنا (c_user=...; xs=... أو JSON)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 4
+            maxLines = 7
+        }
+
+        val etNote = EditText(this).apply {
+            hint = "ملاحظة / تسمية للحساب (اختياري: مثل عقارات بغداد)"
+            setText(targetAccount?.note ?: "")
+        }
+
+        box.addView(etCookies)
+        box.addView(etNote)
+
+        AlertDialog.Builder(this)
+            .setTitle(if (targetAccount != null) "تحديث كوكيز: ${targetAccount.name}" else "إضافة حساب بالكوكيز")
+            .setView(box)
+            .setPositiveButton("تحقق وحفظ") { _, _ ->
+                val raw = etCookies.text.toString().trim()
+                val note = etNote.text.toString().trim()
+                if (raw.isEmpty()) {
+                    Toast.makeText(this, "يرجى لصق الكوكيز أولاً", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val intent = Intent(this, FbLoginActivity::class.java).apply {
+                    putExtra(FbLoginActivity.EXTRA_MODE, "cookies_verify")
+                    putExtra(FbLoginActivity.EXTRA_RAW_COOKIES, raw)
+                    putExtra(FbLoginActivity.EXTRA_NOTE, note)
+                    if (targetAccount != null) {
+                        putExtra(FbLoginActivity.EXTRA_ACCOUNT_ID, targetAccount.id)
+                    }
+                }
+                loginLauncher.launch(intent)
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showEditNoteDialog(account: FbAccountItem) {
+        val et = EditText(this).apply {
+            hint = "اكتب ملاحظة أو اسم توضيحي للحساب..."
+            setText(account.note)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("ملاحظة الحساب: ${account.name}")
+            .setView(et)
+            .setPositiveButton("حفظ") { _, _ ->
+                db.updateAccountNote(account.id, et.text.toString())
+                renderAccountsList()
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun renderAccountsList() {
+        val maxAcc = session.getMaxAccounts().coerceAtMost(10)
+        val accounts = db.getAllAccounts()
+        tvCounter.text = "الحسابات المضافة (${accounts.size} / $maxAcc)"
+        listContainer.removeAllViews()
+
+        if (accounts.isEmpty()) {
+            val emptyTv = TextView(this).apply {
+                text = "لا توجد حسابات مضافة بعد.\nاضغط على (➕ إضافة حساب) للبدء."
+                gravity = Gravity.CENTER
+                setPadding(20, 80, 20, 80)
+                setTextColor(Color.parseColor("#64748B"))
+            }
+            listContainer.addView(emptyTv)
+            return
+        }
+
+        for ((index, acc) in accounts.withIndex()) {
+            val card = CardView(this).apply {
+                radius = 22f
                 cardElevation = 4f
-                strokeWidth = 2
-                strokeColor = ContextCompat.getColor(context, R.color.card_stroke)
-                setCardBackgroundColor(ContextCompat.getColor(context, R.color.card_bg))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = 22 }
+                useCompatPadding = true
+                setCardBackgroundColor(
+                    if (acc.status == "needs_update") Color.parseColor("#FEF2F2") else Color.WHITE
+                )
             }
 
-            val box = LinearLayout(this).apply {
+            val body = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(38, 32, 38, 32)
+                setPadding(26, 22, 26, 22)
             }
 
-            val statusBadge = if (acc.status == "active") "🟢 جلسة نشطة" else "🔴 تحتاج إعادة تسجيل دخول"
-
+            // السطر الأول: الاسم الأصلي + الحالة
+            val topRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
             val tvName = TextView(this).apply {
-                text = "👤 ${acc.fbName}"
-                textSize = 17f
-                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-                setTypeface(null, android.graphics.Typeface.BOLD)
+                text = "${index + 1}. 👤 ${acc.name}"
+                textSize = 15f
+                setTextColor(Color.parseColor("#0F172A"))
+                paint.isFakeBoldText = true
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            val tvId = TextView(this).apply {
-                text = "المعرّف: ${acc.fbUid}  •  $statusBadge"
+            val tvStatus = TextView(this).apply {
+                if (acc.status == "needs_update") {
+                    text = "⚠️ يحتاج تحديث"
+                    setTextColor(Color.parseColor("#DC2626"))
+                } else {
+                    text = "💤 جاهز (خامل)"
+                    setTextColor(Color.parseColor("#16A34A"))
+                }
+                textSize = 12f
+                paint.isFakeBoldText = true
+            }
+            topRow.addView(tvName)
+            topRow.addView(tvStatus)
+            body.addView(topRow)
+
+            // السطر الثاني: الملاحظة / التسمية أسفل الاسم الأصلي
+            val tvNote = TextView(this).apply {
+                text = if (acc.note.isNotEmpty()) "📝 ${acc.note}" else "📝 بدون ملاحظة (اضغط تعديل لإضافة وصف)"
                 textSize = 13f
-                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                setPadding(0, 8, 0, 18)
+                setTextColor(if (acc.note.isNotEmpty()) Color.parseColor("#2563EB") else Color.parseColor("#94A3B8"))
+                setPadding(0, 6, 0, 6)
+            }
+            body.addView(tvNote)
+
+            // سبب التوقف إن وجد
+            if (acc.status == "needs_update" && acc.errorReason.isNotEmpty()) {
+                val tvErr = TextView(this).apply {
+                    text = "السبب: ${acc.errorReason}"
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#B91C1C"))
+                    setPadding(0, 2, 0, 8)
+                }
+                body.addView(tvErr)
             }
 
+            // السطر الثالث: الصفحات المرتبطة
+            val pagesSummary = if (acc.pages.isEmpty()) {
+                "🚩 الصفحات المرتبطة: لا توجد صفحات مستخرجة"
+            } else {
+                "🚩 الصفحات (${acc.pages.size}): " + acc.pages.joinToString("، ") { it.pageName }
+            }
+            val tvPages = TextView(this).apply {
+                text = pagesSummary
+                textSize = 12f
+                setTextColor(Color.parseColor("#475569"))
+                setPadding(0, 4, 0, 12)
+            }
+            body.addView(tvPages)
+
+            // أزرار التحكم بالبطاقة
             val actionsRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
 
-            val btnOpenAccount = MaterialButton(this).apply {
-                text = "🌐 فتح الحساب"
-                cornerRadius = 28
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            val btnUpdate = Button(this).apply {
+                text = if (acc.status == "needs_update") "🔄 تحديث الجلسة الآن" else "🔄 تحديث"
+                textSize = 11f
+                setBackgroundColor(
+                    if (acc.status == "needs_update") Color.parseColor("#DC2626") else Color.parseColor("#E2E8F0")
+                )
+                setTextColor(if (acc.status == "needs_update") Color.WHITE else Color.parseColor("#1E293B"))
+                setOnClickListener { onAddAccountClicked(acc) }
+            }
+
+            val btnPages = Button(this).apply {
+                text = "🚩 الصفحات"
+                textSize = 11f
                 setOnClickListener {
-                    val i = Intent(this@AccountsActivity, FbBrowserActivity::class.java).apply {
-                        putExtra("account_id", acc.id)
-                        putExtra("target_url", "https://www.facebook.com/")
+                    val intent = Intent(this@AccountsActivity, FbLoginActivity::class.java).apply {
+                        putExtra(FbLoginActivity.EXTRA_MODE, "refresh_pages")
+                        putExtra(FbLoginActivity.EXTRA_RAW_COOKIES, acc.cookies)
+                        putExtra(FbLoginActivity.EXTRA_ACCOUNT_ID, acc.id)
+                        putExtra(FbLoginActivity.EXTRA_NOTE, acc.note)
                     }
-                    startActivity(i)
+                    loginLauncher.launch(intent)
                 }
             }
 
-            val btnDel = MaterialButton(this).apply {
-                text = "🗑 حذف"
-                cornerRadius = 28
-                setBackgroundColor(ContextCompat.getColor(context, R.color.danger))
-                setTextColor(ContextCompat.getColor(context, R.color.white))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginStart = 14 }
+            val btnNote = Button(this).apply {
+                text = "✏️ ملاحظة"
+                textSize = 11f
+                setOnClickListener { showEditNoteDialog(acc) }
+            }
+
+            val btnDelete = Button(this).apply {
+                text = "🗑"
+                textSize = 11f
+                setTextColor(Color.parseColor("#DC2626"))
                 setOnClickListener {
-                    db.deleteAccount(acc.id)
-                    renderAccounts()
+                    AlertDialog.Builder(this@AccountsActivity)
+                        .setTitle("حذف الحساب")
+                        .setMessage("هل تريد حذف (${acc.name}) وجميع صفحاته من التطبيق؟")
+                        .setPositiveButton("حذف") { _, _ ->
+                            db.deleteAccount(acc.id)
+                            renderAccountsList()
+                        }
+                        .setNegativeButton("إلغاء", null)
+                        .show()
                 }
             }
 
-            actionsRow.addView(btnOpenAccount)
-            actionsRow.addView(btnDel)
+            actionsRow.addView(btnUpdate)
+            actionsRow.addView(btnPages)
+            actionsRow.addView(btnNote)
+            actionsRow.addView(btnDelete)
+            body.addView(actionsRow)
 
-            box.addView(tvName)
-            box.addView(tvId)
-            box.addView(actionsRow)
-            card.addView(box)
-            container.addView(card)
+            card.addView(body)
+            listContainer.addView(card)
         }
     }
 }
