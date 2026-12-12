@@ -139,15 +139,33 @@ object ApiClient {
         try {
             val conn = (URL("$BASE_URL/api/config").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 15000
-                readTimeout = 15000
+                connectTimeout = 25000
+                readTimeout = 25000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "AutoFB-Android/1.0")
+                setRequestProperty("Connection", "close")
             }
-            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-            val text = BufferedReader(InputStreamReader(stream)).use { it.readText() }
+            val respCode = conn.responseCode
+            val stream = if (respCode in 200..299) conn.inputStream else conn.errorStream
+            val text = if (stream != null) {
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+            } else {
+                ""
+            }
             conn.disconnect()
+            if (!text.trim().startsWith("{")) {
+                return@withContext JSONObject()
+                    .put("ok", false)
+                    .put("error", "استجابة غير صالحة من السيرفر (HTTP $respCode)")
+                    .put("network_error", true)
+            }
             JSONObject(text)
-        } catch (_: Exception) {
-            JSONObject().put("ok", false).put("error", "تعذر الاتصال بالسيرفر.").put("network_error", true)
+        } catch (e: Exception) {
+            val detail = "${e.javaClass.simpleName}: ${e.message ?: "خطأ اتصال"}"
+            JSONObject()
+                .put("ok", false)
+                .put("error", "تعذر الاتصال بالسيرفر ($detail)")
+                .put("network_error", true)
         }
     }
 
@@ -163,18 +181,33 @@ object ApiClient {
 
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 15000
-                readTimeout = 15000
+                connectTimeout = 25000
+                readTimeout = 25000
                 doOutput = true
+                useCaches = false
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "AutoFB-Android/1.0")
+                setRequestProperty("Connection", "close")
                 setRequestProperty("X-App-Signature", reqSig)
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(rawBody) }
             val respCode = conn.responseCode
             val serverHeaderSig = conn.getHeaderField("X-Server-Signature") ?: ""
             val stream = if (respCode in 200..299) conn.inputStream else conn.errorStream
-            val text = BufferedReader(InputStreamReader(stream)).use { it.readText() }
+            val text = if (stream != null) {
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+            } else {
+                ""
+            }
             conn.disconnect()
+
+            if (!text.trim().startsWith("{")) {
+                return@withContext JSONObject()
+                    .put("ok", false)
+                    .put("error", "استجابة غير متوقعة من السيرفر (HTTP $respCode)")
+                    .put("network_error", true)
+            }
 
             val json = JSONObject(text)
             if (!json.optBoolean("ok", false)) {
@@ -189,7 +222,7 @@ object ApiClient {
             val pagePost = if (json.optBoolean("page_posting", false)) "1" else "0"
 
             val nowSec = System.currentTimeMillis() / 1000L
-            if (serverTs == 0L || abs(nowSec - serverTs) > 180L) {
+            if (serverTs == 0L || abs(nowSec - serverTs) > 300L) {
                 return@withContext JSONObject()
                     .put("ok", false)
                     .put("error", "انتهت صلاحية توقيع السيرفر. تأكد من ضبط وقت وتاريخ الهاتف تلقائياً.")
@@ -207,10 +240,11 @@ object ApiClient {
             }
 
             json
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            val detail = "${e.javaClass.simpleName}: ${e.message ?: "خطأ اتصال"}"
             JSONObject()
                 .put("ok", false)
-                .put("error", "تحقق من اتصال الإنترنت وحاول مجدداً.")
+                .put("error", "تحقق من اتصال الإنترنت وحاول مجدداً ($detail)")
                 .put("network_error", true)
         }
     }
