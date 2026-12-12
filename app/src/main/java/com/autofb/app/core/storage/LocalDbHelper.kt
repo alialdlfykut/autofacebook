@@ -53,16 +53,6 @@ data class CampaignItem(
     val failCount: Int get() = failedCount
 }
 
-data class CampaignLogItem(
-    val id: Long,
-    val campaignId: Long,
-    val accountName: String,
-    val groupName: String,
-    val status: String,
-    val message: String,
-    val timestamp: Long
-)
-
 class LocalDbHelper(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
 
@@ -162,6 +152,7 @@ class LocalDbHelper(context: Context) :
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 campaign_id INTEGER,
                 account_name TEXT,
+                identity_name TEXT DEFAULT '',
                 group_name TEXT,
                 status TEXT,
                 message TEXT,
@@ -216,6 +207,7 @@ class LocalDbHelper(context: Context) :
         ensureColumn(db, "campaigns", "created_at", "INTEGER DEFAULT 0")
 
         ensureColumn(db, "campaign_logs", "account_name", "TEXT DEFAULT ''")
+        ensureColumn(db, "campaign_logs", "identity_name", "TEXT DEFAULT ''")
         ensureColumn(db, "campaign_logs", "group_name", "TEXT DEFAULT ''")
         ensureColumn(db, "campaign_logs", "status", "TEXT DEFAULT 'sent'")
         ensureColumn(db, "campaign_logs", "message", "TEXT DEFAULT ''")
@@ -633,17 +625,21 @@ class LocalDbHelper(context: Context) :
         accountName: String,
         groupName: String,
         status: String,
-        message: String
+        message: String,
+        identityName: String = ""
     ) {
+        val db = writableDatabase
+        ensureColumn(db, "campaign_logs", "identity_name", "TEXT DEFAULT ''")
         val cv = ContentValues().apply {
             put("campaign_id", campaignId)
             put("account_name", accountName)
+            put("identity_name", identityName)
             put("group_name", groupName)
             put("status", status)
             put("message", message)
             put("timestamp", System.currentTimeMillis())
         }
-        writableDatabase.insert("campaign_logs", null, cv)
+        db.insert("campaign_logs", null, cv)
     }
 
     fun addPublishLog(
@@ -653,27 +649,39 @@ class LocalDbHelper(context: Context) :
         status: String,
         message: String
     ) {
-        insertCampaignLog(campaignId, accountName, groupName, status, message)
+        insertCampaignLog(campaignId, accountName, groupName, status, message, "")
     }
 
-    fun getLogsForCampaign(campaignId: Long): List<CampaignLogItem> {
-        val list = mutableListOf<CampaignLogItem>()
+    fun addPublishLog(
+        campaignId: Long,
+        accountName: String,
+        identityName: String,
+        groupName: String,
+        status: String,
+        message: String
+    ) {
+        insertCampaignLog(campaignId, accountName, groupName, status, message, identityName)
+    }
+
+    fun getLogsForCampaign(campaignId: Long): List<JSONObject> {
+        val list = mutableListOf<JSONObject>()
+        migrateAllTables(writableDatabase)
         readableDatabase.rawQuery(
-            "SELECT id, campaign_id, account_name, group_name, status, message, timestamp FROM campaign_logs WHERE campaign_id = ? ORDER BY id DESC",
+            "SELECT id, campaign_id, account_name, identity_name, group_name, status, message, timestamp FROM campaign_logs WHERE campaign_id = ? ORDER BY id DESC",
             arrayOf(campaignId.toString())
         ).use { c ->
             while (c.moveToNext()) {
-                list.add(
-                    CampaignLogItem(
-                        id = c.getLong(0),
-                        campaignId = c.getLong(1),
-                        accountName = c.getString(2) ?: "",
-                        groupName = c.getString(3) ?: "",
-                        status = c.getString(4) ?: "sent",
-                        message = c.getString(5) ?: "",
-                        timestamp = c.getLong(6)
-                    )
-                )
+                val obj = JSONObject().apply {
+                    put("id", c.getLong(0))
+                    put("campaign_id", c.getLong(1))
+                    put("account_name", c.getString(2) ?: "")
+                    put("identity_name", c.getString(3) ?: "")
+                    put("group_name", c.getString(4) ?: "")
+                    put("status", c.getString(5) ?: "sent")
+                    put("message", c.getString(6) ?: "")
+                    put("timestamp", c.getLong(7))
+                }
+                list.add(obj)
             }
         }
         return list
