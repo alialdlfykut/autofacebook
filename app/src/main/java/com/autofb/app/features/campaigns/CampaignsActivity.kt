@@ -33,13 +33,17 @@ class CampaignsActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_campaigns)
 
-        db = LocalDbHelper(this)
+        db = LocalDbHelper.getInstance(this)
         container = findViewById(R.id.llCampaignsContainer)
 
         findViewById<MaterialButton>(R.id.btnEmergencyStop).setOnClickListener {
-            db.pauseAllCampaigns()
+            for (camp in db.getAllCampaigns()) {
+                if (camp.status == "running") {
+                    db.updateCampaignProgress(camp.id, "stopped", camp.successCount, camp.failCount)
+                }
+            }
             val stopIntent = Intent(this, PublishForegroundService::class.java).apply {
-                action = PublishForegroundService.ACTION_STOP_ALL
+                action = PublishForegroundService.ACTION_STOP
             }
             startService(stopIntent)
             Toast.makeText(this, "🚨 تم إيقاف جميع الحملات فوراً.", Toast.LENGTH_LONG).show()
@@ -101,14 +105,15 @@ class CampaignsActivity : AppCompatActivity() {
                 else -> "🔴 متوقفة"
             }
 
+            val total = c.successCount + c.failCount
             val tvTitle = TextView(this).apply {
-                text = "${c.name}  [$badge]"
+                text = "${c.title}  [$badge]"
                 textSize = 16f
                 setTextColor(ContextCompat.getColor(context, R.color.text_primary))
                 setTypeface(null, android.graphics.Typeface.BOLD)
             }
             val tvStats = TextView(this).apply {
-                text = "الإجمالي: ${c.totalTasks} | نجح: ${c.successCount} ✅ | فشل: ${c.failedCount} ❌"
+                text = "الإجمالي: $total | نجح: ${c.successCount} ✅ | فشل: ${c.failCount} ❌"
                 textSize = 13f
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
                 setPadding(0, 8, 0, 16)
@@ -134,12 +139,15 @@ class CampaignsActivity : AppCompatActivity() {
                         LinearLayout.LayoutParams.WRAP_CONTENT
                     ).apply { marginStart = 12 }
                     setOnClickListener {
-                        db.updateCampaignStatus(c.id, "paused")
+                        db.updateCampaignProgress(c.id, "paused", c.successCount, c.failCount)
+                        startService(Intent(this@CampaignsActivity, PublishForegroundService::class.java).apply {
+                            action = PublishForegroundService.ACTION_STOP
+                        })
                         renderCampaigns()
                     }
                 }
                 row.addView(btnPause)
-            } else if (c.status == "paused") {
+            } else if (c.status == "paused" || c.status == "stopped") {
                 val btnResume = MaterialButton(this).apply {
                     text = "▶️ استئناف"
                     layoutParams = LinearLayout.LayoutParams(
@@ -147,8 +155,13 @@ class CampaignsActivity : AppCompatActivity() {
                         LinearLayout.LayoutParams.WRAP_CONTENT
                     ).apply { marginStart = 12 }
                     setOnClickListener {
-                        db.updateCampaignStatus(c.id, "running")
-                        val svc = Intent(this@CampaignsActivity, PublishForegroundService::class.java)
+                        db.updateCampaignProgress(c.id, "running", c.successCount, c.failCount)
+                        val svc = Intent(this@CampaignsActivity, PublishForegroundService::class.java).apply {
+                            action = PublishForegroundService.ACTION_START
+                            putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, c.id)
+                            putExtra(PublishForegroundService.EXTRA_POST_TEXT, c.postText)
+                            putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, c.intervalSeconds)
+                        }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svc) else startService(svc)
                         renderCampaigns()
                     }
@@ -163,7 +176,8 @@ class CampaignsActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { marginStart = 12 }
                 setOnClickListener {
-                    db.deleteCampaign(c.id)
+                    db.writableDatabase.delete("publish_logs", "campaign_id = ?", arrayOf(c.id.toString()))
+                    db.writableDatabase.delete("campaigns", "id = ?", arrayOf(c.id.toString()))
                     renderCampaigns()
                 }
             }
