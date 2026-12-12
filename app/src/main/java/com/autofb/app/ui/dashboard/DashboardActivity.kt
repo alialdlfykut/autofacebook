@@ -26,6 +26,7 @@ import com.autofb.app.features.campaigns.CampaignsActivity
 import com.autofb.app.features.groups.GroupsActivity
 import com.autofb.app.features.publish.PublishActivity
 import com.autofb.app.features.settings.SettingsActivity
+import com.autofb.app.ui.splash.SplashActivity
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 
@@ -33,6 +34,7 @@ class DashboardActivity : AppCompatActivity() {
 
     private lateinit var db: LocalDbHelper
     private var tvLiveSummary: TextView? = null
+    private var tvSubInfoRef: TextView? = null
 
     private val notifPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -42,20 +44,27 @@ class DashboardActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         runCatching { SettingsActivity.applySavedTheme(this) }
         super.onCreate(savedInstanceState)
+
+        if (!SessionManager.isVerifiedInMemory) {
+            startActivity(Intent(this, SplashActivity::class.java))
+            finish()
+            return
+        }
+
         setContentView(R.layout.activity_dashboard)
 
         try {
-            db = LocalDbHelper(this)
+            db = LocalDbHelper.getInstance(this)
             runCatching { AppUpdater.checkForUpdate(this, manual = false) }
 
             val session = SessionManager(this)
             val tvWelcome = findViewById<TextView>(R.id.tvWelcome)
             val tvSubInfo = findViewById<TextView>(R.id.tvSubInfo)
+            tvSubInfoRef = tvSubInfo
 
             val name = session.getCustomerName().ifEmpty { "مشترك" }
-            val exp = session.getExpiresAt().ifEmpty { "مفتوح" }
             tvWelcome.text = "أهلاً بك، $name 🟢"
-            tvSubInfo.text = "الحسابات: ${session.getMaxAccounts()} | الانتهاء: $exp\nالكود: ${session.getCode()}"
+            updateSubscriptionBanner(session)
 
             findViewById<MaterialCardView>(R.id.cardAccounts).setOnClickListener {
                 startActivity(Intent(this, AccountsActivity::class.java))
@@ -120,7 +129,21 @@ class DashboardActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!SessionManager.isVerifiedInMemory) {
+            startActivity(Intent(this, SplashActivity::class.java))
+            finish()
+            return
+        }
+        updateSubscriptionBanner(SessionManager(this))
         refreshLiveStats()
+    }
+
+    private fun updateSubscriptionBanner(session: SessionManager) {
+        val exp = session.getExpiresAt().ifEmpty { "مفتوح" }
+        val pagesTxt = if (session.isPagePostingEnabled()) "مفعلة ✅" else "مقفولة ❌"
+        tvSubInfoRef?.text =
+            "الباقة: ${session.getPlanName()} | الحسابات: ${session.getMaxAccounts()} | التبديل: ${session.getRemainingSwaps()}/${session.getTotalSwaps()}\n" +
+            "الصفحات: $pagesTxt | الانتهاء: $exp | الكود: ${session.getCode()}"
     }
 
     private fun refreshLiveStats() {
