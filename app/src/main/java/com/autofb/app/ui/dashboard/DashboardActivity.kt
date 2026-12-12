@@ -1,6 +1,8 @@
 package com.autofb.app.ui.dashboard
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,6 +12,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -42,18 +45,17 @@ class DashboardActivity : AppCompatActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        runCatching { SettingsActivity.applySavedTheme(this) }
         super.onCreate(savedInstanceState)
 
-        if (!SessionManager.isVerifiedInMemory) {
-            startActivity(Intent(this, SplashActivity::class.java))
-            finish()
-            return
-        }
-
-        setContentView(R.layout.activity_dashboard)
-
         try {
+            if (!SessionManager.isVerifiedInMemory) {
+                startActivity(Intent(this, SplashActivity::class.java))
+                finish()
+                return
+            }
+
+            setContentView(R.layout.activity_dashboard)
+
             db = LocalDbHelper.getInstance(this)
             runCatching { AppUpdater.checkForUpdate(this, manual = false) }
 
@@ -122,8 +124,8 @@ class DashboardActivity : AppCompatActivity() {
             }
 
             requestInitialPermissionsOnce()
-        } catch (e: Exception) {
-            Toast.makeText(this, "تنبيه أثناء تهيئة الواجهة: ${e.message}", Toast.LENGTH_LONG).show()
+        } catch (t: Throwable) {
+            showCrashDetails("خطأ أثناء فتح الشاشة الرئيسية (DashboardActivity)", t)
         }
     }
 
@@ -199,6 +201,35 @@ class DashboardActivity : AppCompatActivity() {
                     .setNegativeButton("لاحقاً", null)
                     .show()
             }
+        }
+    }
+
+    private fun showCrashDetails(title: String, throwable: Throwable) {
+        val details = buildString {
+            appendLine(title)
+            appendLine("--------------------")
+            appendLine("${throwable::class.java.name}: ${throwable.message}")
+            throwable.cause?.let { c ->
+                appendLine("Caused by: ${c::class.java.name}: ${c.message}")
+            }
+            appendLine()
+            appendLine(throwable.stackTraceToString().take(2500))
+        }
+
+        val scroll = ScrollView(this)
+        val tv = TextView(this).apply {
+            text = details
+            textSize = 12f
+            setPadding(32, 32, 32, 32)
+            setTextIsSelectable(true)
+        }
+        scroll.addView(tv)
+        setContentView(scroll)
+
+        runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("AutoFB_Error", details))
+            Toast.makeText(this, "تم نسخ تفاصيل الخطأ تلقائياً، الصقها وأرسلها لي.", Toast.LENGTH_LONG).show()
         }
     }
 }
