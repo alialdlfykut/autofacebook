@@ -2,14 +2,20 @@ package com.autofb.app.features.campaigns
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.autofb.app.R
@@ -20,11 +26,19 @@ import com.autofb.app.core.storage.SessionManager
 import com.autofb.app.ui.splash.SplashActivity
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
+import org.json.JSONArray
 
 class CampaignsActivity : AppCompatActivity() {
 
     private lateinit var db: LocalDbHelper
     private lateinit var llCampaignsContainer: LinearLayout
+    private val refreshHandler = Handler(Looper.getMainLooper())
+    private val autoRefreshTask = object : Runnable {
+        override fun run() {
+            runCatching { renderCampaigns() }
+            refreshHandler.postDelayed(this, 5000L)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -45,8 +59,8 @@ class CampaignsActivity : AppCompatActivity() {
                     action = PublishForegroundService.ACTION_STOP
                 }
                 startService(stopIntent)
-                Toast.makeText(this, "🛑 تم إرسال أمر الإيقاف الفوري", Toast.LENGTH_SHORT).show()
-                llCampaignsContainer.postDelayed({ renderCampaigns() }, 600)
+                Toast.makeText(this, "🛑 تم إرسال أمر الإيقاف الفوري لجميع الحملات", Toast.LENGTH_SHORT).show()
+                llCampaignsContainer.postDelayed({ renderCampaigns() }, 500)
             }
 
             renderCampaigns()
@@ -65,9 +79,15 @@ class CampaignsActivity : AppCompatActivity() {
             }
             if (!::db.isInitialized) db = LocalDbHelper.getInstance(this)
             renderCampaigns()
+            refreshHandler.postDelayed(autoRefreshTask, 5000L)
         } catch (t: Throwable) {
             showCrashDetails("خطأ أثناء تحديث قائمة الحملات", t)
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        refreshHandler.removeCallbacks(autoRefreshTask)
     }
 
     private fun renderCampaigns() {
@@ -91,9 +111,14 @@ class CampaignsActivity : AppCompatActivity() {
         }
     }
 
+    private fun getRemainingCount(camp: CampaignItem): Int {
+        val extra = db.getRowExtraObject("campaigns", camp.id)
+        return extra.optJSONArray("remaining_tasks")?.length() ?: 0
+    }
+
     private fun buildCampaignCard(camp: CampaignItem): MaterialCardView {
         val card = MaterialCardView(this).apply {
-            radius = 32f
+            radius = 30f
             cardElevation = 3f
             setCardBackgroundColor(ContextCompat.getColor(context, R.color.card_bg))
             strokeColor = ContextCompat.getColor(context, R.color.card_stroke)
@@ -101,7 +126,7 @@ class CampaignsActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 16 }
+            ).apply { bottomMargin = 18 }
         }
 
         val col = LinearLayout(this).apply {
@@ -111,10 +136,14 @@ class CampaignsActivity : AppCompatActivity() {
 
         val statusBadge = when (camp.status) {
             "running" -> "🟢 جارية الآن"
+            "paused" -> "⏸️ متوقفة مؤقتاً"
             "completed" -> "✅ مكتملة"
             "stopped" -> "🛑 متوقفة"
             else -> camp.status
         }
+
+        val remainingCount = getRemainingCount(camp)
+        val mins = (camp.intervalSeconds / 60).coerceAtLeast(1)
 
         val tvTitle = TextView(this).apply {
             text = "${camp.title}  —  $statusBadge"
@@ -124,14 +153,140 @@ class CampaignsActivity : AppCompatActivity() {
         }
 
         val tvStats = TextView(this).apply {
-            text = "نجاح: ${camp.successCount}  |  فشل: ${camp.failCount}  |  الفاصل: ${camp.intervalSeconds} ثانية"
+            text = "نجاح: ${camp.successCount} ✅  |  فشل: ${camp.failCount} ❌  |  المتبقي بالطابور: $remainingCount  |  الفاصل: $mins د"
             textSize = 13f
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-            setPadding(0, 8, 0, 12)
+            setPadding(0, 8, 0, 14)
         }
 
+        // صف التحكم 1: (إيقاف مؤقت / تشغيل) + (إيقاف نهائي)
+        val controlRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 8)
+        }
+
+        if (camp.status == "running") {
+            val btnPause = MaterialButton(this).apply {
+                text = "⏸️ إيقاف مؤقت"
+                setBackgroundColor(ContextCompat.getColor(context, R.color.warning))
+                setTextColor(ContextCompat.getColor(context, R.color.white))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = 8
+                }
+                setOnClickListener {
+                    db.updateCampaignProgress(camp.id, "paused", camp.successCount, camp.failCount)
+                    val svc = Intent(this@CampaignsActivity, PublishForegroundService::class.java).apply {
+                        action = PublishForegroundService.ACTION_PAUSE
+                        putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, camp.id)
+                    }
+                    startService(svc)
+                    Toast.makeText(context, "⏸️ تم إيقاف الحملة مؤقتاً وحفظ الطابور", Toast.LENGTH_SHORT).show()
+                    renderCampaigns()
+                }
+            }
+            controlRow1.addView(btnPause)
+        } else {
+            val btnStart = MaterialButton(this).apply {
+                text = if (camp.status == "paused" && remainingCount > 0) "▶️ استئناف المتبقي" else "▶️ تشغيل الحملة"
+                setBackgroundColor(ContextCompat.getColor(context, R.color.success))
+                setTextColor(ContextCompat.getColor(context, R.color.white))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = 8
+                }
+                setOnClickListener {
+                    if (camp.status != "paused" || remainingCount == 0) {
+                        // إعادة ضبط الطابور للبدء من جديد
+                        db.setRowExtraField("campaigns", camp.id, "remaining_tasks", JSONArray())
+                    }
+                    db.updateCampaignProgress(camp.id, "running", camp.successCount, camp.failCount)
+                    val svc = Intent(this@CampaignsActivity, PublishForegroundService::class.java).apply {
+                        action = PublishForegroundService.ACTION_START
+                        putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, camp.id)
+                        putExtra(PublishForegroundService.EXTRA_POST_TEXT, camp.postText)
+                        putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, camp.intervalSeconds)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        ContextCompat.startForegroundService(this@CampaignsActivity, svc)
+                    } else {
+                        startService(svc)
+                    }
+                    Toast.makeText(context, "🚀 تم تشغيل الحملة", Toast.LENGTH_SHORT).show()
+                    renderCampaigns()
+                }
+            }
+            controlRow1.addView(btnStart)
+        }
+
+        val btnStop = MaterialButton(this).apply {
+            text = "🛑 إيقاف"
+            setBackgroundColor(ContextCompat.getColor(context, R.color.danger))
+            setTextColor(ContextCompat.getColor(context, R.color.white))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                db.updateCampaignProgress(camp.id, "stopped", camp.successCount, camp.failCount)
+                val svc = Intent(this@CampaignsActivity, PublishForegroundService::class.java).apply {
+                    action = PublishForegroundService.ACTION_STOP
+                    putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, camp.id)
+                }
+                startService(svc)
+                Toast.makeText(context, "🛑 تم إيقاف الحملة نهائياً", Toast.LENGTH_SHORT).show()
+                renderCampaigns()
+            }
+        }
+        controlRow1.addView(btnStop)
+
+        // صف التحكم 2: (تعديل الحملة) + (حذف الحملة)
+        val controlRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 8)
+        }
+
+        val btnEdit = MaterialButton(
+            this,
+            null,
+            com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "✏️ تعديل"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 8
+            }
+            setOnClickListener { showEditCampaignDialog(camp) }
+        }
+
+        val btnDelete = MaterialButton(
+            this,
+            null,
+            com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "🗑️ حذف"
+            setTextColor(ContextCompat.getColor(context, R.color.danger))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                AlertDialog.Builder(this@CampaignsActivity)
+                    .setTitle("🗑️ حذف الحملة")
+                    .setMessage("هل تريد حذف الحملة (${camp.title}) وسجلاتها نهائياً؟")
+                    .setPositiveButton("نعم، احذف") { _, _ ->
+                        if (camp.status == "running") {
+                            startService(Intent(this@CampaignsActivity, PublishForegroundService::class.java).apply {
+                                action = PublishForegroundService.ACTION_STOP
+                                putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, camp.id)
+                            })
+                        }
+                        deleteCampaignFromDb(camp.id)
+                        Toast.makeText(context, "✅ تم حذف الحملة", Toast.LENGTH_SHORT).show()
+                        renderCampaigns()
+                    }
+                    .setNegativeButton("إلغاء", null)
+                    .show()
+            }
+        }
+
+        controlRow2.addView(btnEdit)
+        controlRow2.addView(btnDelete)
+
+        // زر الدخول لتفاصيل الحملة والطابور المتبقي
         val btnLogs = MaterialButton(this).apply {
-            text = "📄 عرض سجل النشر التفصيلي"
+            text = "📋 إدارة الكروبات المتبقية والتقرير ($remainingCount متبقي)"
             setBackgroundColor(ContextCompat.getColor(context, R.color.brand_primary))
             setTextColor(ContextCompat.getColor(context, R.color.white))
             setOnClickListener {
@@ -146,9 +301,74 @@ class CampaignsActivity : AppCompatActivity() {
 
         col.addView(tvTitle)
         col.addView(tvStats)
+        col.addView(controlRow1)
+        col.addView(controlRow2)
         col.addView(btnLogs)
         card.addView(col)
         return card
+    }
+
+    private fun showEditCampaignDialog(camp: CampaignItem) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 24, 40, 12)
+        }
+
+        val etTitle = EditText(this).apply {
+            hint = "عنوان الحملة"
+            setText(camp.title)
+        }
+        val etPost = EditText(this).apply {
+            hint = "نص المنشور"
+            minLines = 4
+            gravity = Gravity.TOP
+            setText(camp.postText)
+        }
+        val etMins = EditText(this).apply {
+            hint = "الفاصل الزمني بين المنشورات (بالدقائق)"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(((camp.intervalSeconds / 60).coerceAtLeast(1)).toString())
+        }
+
+        box.addView(TextView(this).apply { text = "عنوان الحملة:" })
+        box.addView(etTitle)
+        box.addView(TextView(this).apply {
+            text = "نص المنشور:"
+            setPadding(0, 14, 0, 0)
+        })
+        box.addView(etPost)
+        box.addView(TextView(this).apply {
+            text = "الفاصل الزمني (بالدقائق):"
+            setPadding(0, 14, 0, 0)
+        })
+        box.addView(etMins)
+
+        AlertDialog.Builder(this)
+            .setTitle("✏️ تعديل الحملة")
+            .setView(box)
+            .setPositiveButton("💾 حفظ التعديلات") { _, _ ->
+                val newTitle = etTitle.text.toString().trim().ifEmpty { camp.title }
+                val newPost = etPost.text.toString().trim()
+                val newMins = etMins.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 1
+                val newSec = (newMins * 60).coerceAtLeast(15)
+
+                val cv = ContentValues().apply {
+                    put("title", newTitle)
+                    put("post_text", newPost)
+                    put("interval_seconds", newSec)
+                }
+                db.writableDatabase.update("campaigns", cv, "id = ?", arrayOf(camp.id.toString()))
+                Toast.makeText(this, "✅ تم تحديث بيانات الحملة", Toast.LENGTH_SHORT).show()
+                renderCampaigns()
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun deleteCampaignFromDb(campaignId: Long) {
+        val wdb = db.writableDatabase
+        wdb.delete("publish_logs", "campaign_id = ?", arrayOf(campaignId.toString()))
+        wdb.delete("campaigns", "id = ?", arrayOf(campaignId.toString()))
     }
 
     private fun showCrashDetails(title: String, throwable: Throwable) {
