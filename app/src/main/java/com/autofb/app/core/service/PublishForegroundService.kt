@@ -12,13 +12,14 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.webkit.CookieManager
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.app.NotificationCompat
 import com.autofb.app.R
 import com.autofb.app.core.api.ApiClient
+import com.autofb.app.core.storage.CampaignItem
 import com.autofb.app.core.storage.FbAccountItem
-import com.autofb.app.core.storage.FbGroupItem
 import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.core.storage.SessionManager
 import kotlinx.coroutines.CancellationException
@@ -32,11 +33,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
 
 class PublishForegroundService : Service() {
 
     companion object {
         const val ACTION_START = "com.autofb.app.ACTION_START_PUBLISH"
+        const val ACTION_PAUSE = "com.autofb.app.ACTION_PAUSE_PUBLISH"
         const val ACTION_STOP = "com.autofb.app.ACTION_STOP_PUBLISH"
         const val ACTION_SHUTDOWN_APP = "com.autofb.app.ACTION_SHUTDOWN_APP"
         const val EXTRA_CAMPAIGN_ID = "campaign_id"
@@ -46,6 +50,8 @@ class PublishForegroundService : Service() {
 
         private const val CHANNEL_ID = "autofb_publish_channel"
         private const val NOTIF_ID = 4041
+        private const val DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -53,11 +59,45 @@ class PublishForegroundService : Service() {
     private lateinit var db: LocalDbHelper
     private lateinit var session: SessionManager
     private var hiddenWebView: WebView? = null
+    private var activeCampaignId: Long = -1L
 
-    private data class IdentityTask(
-        val label: String,
-        val pageId: String? // null = الحساب الشخصي، غير null = النشر بهوية الصفحة
-    )
+    data class QueueTaskItem(
+        val taskId: String,
+        val accountId: Long,
+        val fbUserId: String,
+        val accountName: String,
+        val identityLabel: String,
+        val pageId: String,
+        val groupId: String,
+        val groupName: String,
+        val groupUrl: String
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("task_id", taskId)
+            put("account_id", accountId)
+            put("fb_user_id", fbUserId)
+            put("account_name", accountName)
+            put("identity_label", identityLabel)
+            put("page_id", pageId)
+            put("group_id", groupId)
+            put("group_name", groupName)
+            put("group_url", groupUrl)
+        }
+
+        companion object {
+            fun fromJson(obj: JSONObject): QueueTaskItem = QueueTaskItem(
+                taskId = obj.optString("task_id", ""),
+                accountId = obj.optLong("account_id", 0L),
+                fbUserId = obj.optString("fb_user_id", ""),
+                accountName = obj.optString("account_name", ""),
+                identityLabel = obj.optString("identity_label", ""),
+                pageId = obj.optString("page_id", ""),
+                groupId = obj.optString("group_id", ""),
+                groupName = obj.optString("group_name", ""),
+                groupUrl = obj.optString("group_url", "")
+            )
+        }
+    }
 
     private sealed class PostOutcome {
         object Success : PostOutcome()
@@ -73,21 +113,70 @@ class PublishForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP || intent?.action == ACTION_SHUTDOWN_APP) {
+        val action = intent?.action ?: ACTION_START
+        val incomingCampId = intent?.getLongExtra(EXTRA_CAMPAIGN_ID, -1L) ?: -1L
+
+        if (action == ACTION_SHUTDOWN_APP) {
             session.clearInMemoryVerification()
-            stopEverything("تم إيقاف الحملة وإغلاق المحرك")
+            workerJob?.cancel()
+            updateNotification("تم إيقاف المحرك وإغلاق البرنامج")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
             return START_NOT_STICKY
         }
 
-        val campaignId = intent?.getLongExtra(EXTRA_CAMPAIGN_ID, 0L) ?: 0L
-        val postText = intent?.getStringExtra(EXTRA_POST_TEXT) ?: ""
-        val intervalSec = intent?.getIntExtra(EXTRA_INTERVAL_SEC, 30) ?: 30
+        if (action == ACTION_PAUSE) {
+            if (incomingCampId > 0L) {
+                val camp = db.getAllCampaigns().find { it.id == incomingCampId }
+                if (camp != null) {
+                    db.updateCampaignProgress(camp.id, "paused", camp.successCount, camp.failCount)
+                }
+            }
+            if (incomingCampId <= 0L || incomingCampId == activeCampaignId) {
+                workerJob?.cancel()
+                updateNotification("⏸️ تم إيقاف الحملة مؤقتاً")
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
 
-        startForeground(NOTIF_ID, buildNotification("جاري التحقق من الترخيص وتجهيز الطابور..."))
+        if (action == ACTION_STOP) {
+            if (incomingCampId > 0L) {
+                val camp = db.getAllCampaigns().find { it.id == incomingCampId }
+                if (camp != null) {
+                    db.updateCampaignProgress(camp.id, "stopped", camp.successCount, camp.failCount)
+                    db.setRowExtraField("campaigns", camp.id, "remaining_tasks", JSONArray())
+                }
+                if (incomingCampId == activeCampaignId) {
+                    workerJob?.cancel()
+                    updateNotification("🛑 تم إيقاف الحملة نهائياً")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            } else {
+                // إيقاف طوارئ عام لكل الحملات الجارية
+                db.getAllCampaigns().filter { it.status == "running" || it.status == "paused" }.forEach {
+                    db.updateCampaignProgress(it.id, "stopped", it.successCount, it.failCount)
+                }
+                workerJob?.cancel()
+                updateNotification("🛑 تم إيقاف جميع الحملات")
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
+
+        val campaignId = incomingCampId
+        activeCampaignId = campaignId
+        val fallbackPostText = intent?.getStringExtra(EXTRA_POST_TEXT) ?: ""
+        val fallbackIntervalSec = intent?.getIntExtra(EXTRA_INTERVAL_SEC, 30) ?: 30
+
+        startForeground(NOTIF_ID, buildNotification("جاري التحقق من الترخيص وتجهيز طابور النشر..."))
 
         workerJob?.cancel()
         workerJob = serviceScope.launch {
-            runSequentialQueue(campaignId, postText, intervalSec)
+            runSequentialQueue(campaignId, fallbackPostText, fallbackIntervalSec)
         }
 
         return START_NOT_STICKY
@@ -95,8 +184,8 @@ class PublishForegroundService : Service() {
 
     private suspend fun runSequentialQueue(
         campaignId: Long,
-        postText: String,
-        intervalSec: Int
+        fallbackPostText: String,
+        fallbackIntervalSec: Int
     ) {
         val code = session.getCode()
         val deviceId = session.getDeviceId()
@@ -106,33 +195,39 @@ class PublishForegroundService : Service() {
             return
         }
 
-        val groups = withContext(Dispatchers.IO) { db.getSelectedGroups() }
-        val maxAcc = session.getMaxAccounts()
-        val allowPages = session.isPagePostingEnabled()
+        val initialCamp = withContext(Dispatchers.IO) {
+            db.getAllCampaigns().find { it.id == campaignId }
+        }
+        val activePostText = initialCamp?.postText?.ifBlank { fallbackPostText } ?: fallbackPostText
+        val activeIntervalSec = (initialCamp?.intervalSeconds ?: fallbackIntervalSec).coerceAtLeast(10)
 
-        val accountsQueue = withContext(Dispatchers.IO) {
-            db.getAllAccounts()
-                .take(maxAcc)
-                .filter { acc ->
-                    acc.status != "needs_update" &&
-                        (acc.publishPersonal || (allowPages && acc.pages.any { it.isEnabled }))
-                }
+        var successTotal = initialCamp?.successCount ?: 0
+        var failTotal = initialCamp?.failCount ?: 0
+
+        // بناء أو استرجاع طابور المهام المتبقية من extra_json
+        var remainingTasks = withContext(Dispatchers.IO) {
+            loadOrBuildRemainingTasks(campaignId)
         }
 
-        if (accountsQueue.isEmpty() || groups.isEmpty()) {
+        if (remainingTasks.isEmpty()) {
+            withContext(Dispatchers.IO) {
+                db.updateCampaignProgress(campaignId, "completed", successTotal, failTotal)
+            }
+            updateNotification("✅ لا توجد مهام متبقية في طابور الحملة")
+            delay(2000L)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
 
-        val activeIds = accountsQueue.map { it.fbUserId }
-        val includesPages = allowPages && accountsQueue.any { acc -> acc.pages.any { it.isEnabled } }
+        val activeIds = remainingTasks.map { it.fbUserId }.distinct()
+        val includesPages = remainingTasks.any { it.pageId.isNotEmpty() }
 
-        // 1. فحص لحظي صارم عند بدء الخدمة (بدون محاولات احتياطية)
+        // 1. فحص لحظي صارم عند بدء/استئناف الحملة
         val startAuth = ApiClient.authorizeCampaign(code, deviceId, activeIds, includesPages)
         if (!startAuth.optBoolean("ok", false)) {
             withContext(Dispatchers.IO) {
-                db.updateCampaignProgress(campaignId, "stopped", 0, 0)
+                db.updateCampaignProgress(campaignId, "stopped", successTotal, failTotal)
             }
             updateNotification("⛔ تم إيقاف الحملة: ${startAuth.optString("error", "رفض الترخيص")}")
             delay(3000L)
@@ -142,18 +237,49 @@ class PublishForegroundService : Service() {
         }
         session.applyServerPayload(code, startAuth)
 
-        var successTotal = 0
-        var failTotal = 0
+        withContext(Dispatchers.IO) {
+            db.updateCampaignProgress(campaignId, "running", successTotal, failTotal)
+        }
+
+        var currentOpenedAccountId = -1L
+        var lastServerCheckAtMs = System.currentTimeMillis()
+        var stopStatusToPersist = "completed"
 
         try {
-            for ((accIndex, account) in accountsQueue.withIndex()) {
-                // 2. فحص السيرفر أثناء سير الحملة الشغالة (يسمح بـ 5 محاولات إعادة اتصال عند تقطع الإنترنت)
-                if (accIndex > 0) {
+            while (true) {
+                // إعادة قراءة الحالة والطابور لحظياً لدعم الإيقاف المؤقت أو حذف كروبات من الطابور أثناء التشغيل
+                val liveCamp: CampaignItem? = withContext(Dispatchers.IO) {
+                    db.getAllCampaigns().find { it.id == campaignId }
+                }
+                if (liveCamp == null || liveCamp.status == "stopped") {
+                    stopStatusToPersist = "stopped"
+                    break
+                }
+                if (liveCamp.status == "paused") {
+                    stopStatusToPersist = "paused"
+                    break
+                }
+
+                val currentPostText = liveCamp.postText.ifBlank { activePostText }
+                val currentIntervalSec = liveCamp.intervalSeconds.coerceAtLeast(10)
+
+                remainingTasks = withContext(Dispatchers.IO) {
+                    readRemainingTasksFromDb(campaignId)
+                }
+                if (remainingTasks.isEmpty()) {
+                    stopStatusToPersist = "completed"
+                    break
+                }
+
+                val task = remainingTasks.first()
+
+                // فحص السيرفر الدوري كل 3 دقائق أثناء استمرار الحملة
+                if (System.currentTimeMillis() - lastServerCheckAtMs > 180_000L) {
                     val midAuth = ApiClient.verifyDuringCampaign(
                         code = code,
                         deviceId = deviceId,
-                        activeFbIds = activeIds,
-                        includesPages = includesPages,
+                        activeFbIds = remainingTasks.map { it.fbUserId }.distinct(),
+                        includesPages = remainingTasks.any { it.pageId.isNotEmpty() },
                         maxRetries = 5
                     )
                     if (!midAuth.optBoolean("ok", false)) {
@@ -161,126 +287,212 @@ class PublishForegroundService : Service() {
                         withContext(Dispatchers.IO) {
                             db.addPublishLog(
                                 campaignId,
-                                account.name,
+                                task.accountName,
                                 "نظام الحماية",
                                 "-",
                                 "stopped",
                                 "⛔ $stopReason"
                             )
-                            db.updateCampaignProgress(campaignId, "stopped", successTotal, failTotal)
                         }
+                        stopStatusToPersist = "stopped"
                         updateNotification("⛔ $stopReason")
                         delay(3000L)
                         break
                     }
                     session.applyServerPayload(code, midAuth)
+                    lastServerCheckAtMs = System.currentTimeMillis()
                 }
 
-                // إعادة قراءة صلاحية الصفحات الديناميكية من السيرفر لحظياً
-                val currentAllowPages = session.isPagePostingEnabled()
-
-                val identities = mutableListOf<IdentityTask>()
-                if (account.publishPersonal) {
-                    identities.add(IdentityTask(label = "الحساب الشخصي (${account.name})", pageId = null))
+                val account = withContext(Dispatchers.IO) {
+                    db.getAccountById(task.accountId) ?: db.getAccountByFbId(task.fbUserId)
                 }
-                if (currentAllowPages) {
-                    for (page in account.pages.filter { it.isEnabled }) {
-                        identities.add(IdentityTask(label = "صفحة: ${page.pageName}", pageId = page.pageId))
+
+                if (account == null || account.status == "needs_update") {
+                    withContext(Dispatchers.IO) {
+                        removeAccountTasksFromQueue(campaignId, task.accountId)
                     }
+                    continue
                 }
-                if (identities.isEmpty()) continue
 
-                updateNotification("فتح الحساب (${accIndex + 1}/${accountsQueue.size}): ${account.name}")
+                // تبديل الجلسة المعزولة عند تغير الحساب
+                if (currentOpenedAccountId != account.id) {
+                    if (currentOpenedAccountId != -1L) {
+                        closeAndWipeSession()
+                        updateNotification("تبريد 10 ثوانٍ قبل فتح الحساب التالي (${account.name})...")
+                        delay(10_000L)
+                    }
+                    updateNotification("فتح جلسة الحساب: ${account.name} (متبقي ${remainingTasks.size} مهام)")
+                    openIsolatedSession(account)
+                    currentOpenedAccountId = account.id
+                }
 
-                openIsolatedSession(account)
+                updateNotification("${account.name} ➔ ${task.groupName} (متبقي ${remainingTasks.size})")
+                val outcome = publishSinglePost(account, task, currentPostText)
 
-                var accountAborted = false
+                // إزالة المهمة المنفذة من الطابور المتبقي
+                withContext(Dispatchers.IO) {
+                    removeTaskFromQueue(campaignId, task.taskId)
+                }
 
-                for (identity in identities) {
-                    if (accountAborted) break
-
-                    for (group in groups) {
-                        if (accountAborted) break
-
-                        updateNotification("${account.name} ➔ ${identity.label} ➔ ${group.name}")
-                        val outcome = publishSinglePost(account, identity, group, postText)
-
-                        when (outcome) {
-                            is PostOutcome.Success -> {
-                                successTotal++
-                                withContext(Dispatchers.IO) {
-                                    db.addPublishLog(
-                                        campaignId,
-                                        account.name,
-                                        identity.label,
-                                        group.name,
-                                        "success",
-                                        "تم النشر بنجاح"
-                                    )
-                                    db.updateCampaignProgress(campaignId, "running", successTotal, failTotal)
-                                }
-                                delay(intervalSec * 1000L)
-                            }
-
-                            is PostOutcome.GroupMinorError -> {
-                                failTotal++
-                                withContext(Dispatchers.IO) {
-                                    db.addPublishLog(
-                                        campaignId,
-                                        account.name,
-                                        identity.label,
-                                        group.name,
-                                        "failed",
-                                        outcome.reason
-                                    )
-                                    db.updateCampaignProgress(campaignId, "running", successTotal, failTotal)
-                                }
-                                delay(5000L)
-                            }
-
-                            is PostOutcome.AccountFatalError -> {
-                                failTotal++
-                                accountAborted = true
-                                withContext(Dispatchers.IO) {
-                                    db.markAccountNeedsUpdate(account.id, outcome.reason)
-                                    db.addPublishLog(
-                                        campaignId,
-                                        account.name,
-                                        identity.label,
-                                        group.name,
-                                        "account_stopped",
-                                        "⚠️ توقف الحساب ويحتاج تحديث: ${outcome.reason}"
-                                    )
-                                    db.updateCampaignProgress(campaignId, "running", successTotal, failTotal)
-                                }
-                                updateNotification("⚠️ توقف (${account.name}) لوجود خطأ/حظر — جاري الانتقال للحساب التالي")
-                            }
+                when (outcome) {
+                    is PostOutcome.Success -> {
+                        successTotal++
+                        withContext(Dispatchers.IO) {
+                            db.addPublishLog(
+                                campaignId,
+                                account.name,
+                                task.identityLabel,
+                                task.groupName,
+                                "success",
+                                "تم النشر بنجاح"
+                            )
+                            db.updateCampaignProgress(campaignId, "running", successTotal, failTotal)
+                        }
+                        val hasMore = withContext(Dispatchers.IO) {
+                            readRemainingTasksFromDb(campaignId).isNotEmpty()
+                        }
+                        if (hasMore) {
+                            updateNotification("✅ نجح النشر في (${task.groupName}) — انتظار ${currentIntervalSec} ثانية...")
+                            delay(currentIntervalSec * 1000L)
                         }
                     }
-                }
 
-                closeAndWipeSession()
+                    is PostOutcome.GroupMinorError -> {
+                        failTotal++
+                        withContext(Dispatchers.IO) {
+                            db.addPublishLog(
+                                campaignId,
+                                account.name,
+                                task.identityLabel,
+                                task.groupName,
+                                "failed",
+                                outcome.reason
+                            )
+                            db.updateCampaignProgress(campaignId, "running", successTotal, failTotal)
+                        }
+                        delay(4000L)
+                    }
 
-                if (accIndex < accountsQueue.lastIndex) {
-                    updateNotification("تم إغلاق (${account.name}) — تبريد 12 ثانية قبل فتح الحساب التالي...")
-                    delay(12_000L)
+                    is PostOutcome.AccountFatalError -> {
+                        failTotal++
+                        withContext(Dispatchers.IO) {
+                            db.markAccountNeedsUpdate(account.id, outcome.reason)
+                            removeAccountTasksFromQueue(campaignId, account.id)
+                            db.addPublishLog(
+                                campaignId,
+                                account.name,
+                                task.identityLabel,
+                                task.groupName,
+                                "account_stopped",
+                                "⚠️ توقف الحساب ويحتاج تحديث: ${outcome.reason}"
+                            )
+                            db.updateCampaignProgress(campaignId, "running", successTotal, failTotal)
+                        }
+                        closeAndWipeSession()
+                        currentOpenedAccountId = -1L
+                        updateNotification("⚠️ توقف (${account.name}) — جاري الانتقال للحساب التالي")
+                        delay(3000L)
+                    }
                 }
             }
 
             withContext(Dispatchers.IO) {
-                db.updateCampaignProgress(campaignId, "completed", successTotal, failTotal)
+                val latest = db.getAllCampaigns().find { it.id == campaignId }
+                val finalState = if (latest?.status == "paused") "paused" else stopStatusToPersist
+                db.updateCampaignProgress(campaignId, finalState, successTotal, failTotal)
             }
-            updateNotification("✅ اكتمل الطابور: نجح $successTotal | فشل $failTotal")
-            delay(3000L)
+
+            if (stopStatusToPersist == "completed") {
+                updateNotification("✅ اكتملت الحملة: نجح $successTotal | فشل $failTotal")
+                delay(3000L)
+            }
         } catch (_: CancellationException) {
             withContext(Dispatchers.IO) {
-                db.updateCampaignProgress(campaignId, "stopped", successTotal, failTotal)
+                val latest = db.getAllCampaigns().find { it.id == campaignId }
+                val preserveStatus = if (latest?.status == "paused") "paused" else "stopped"
+                db.updateCampaignProgress(campaignId, preserveStatus, successTotal, failTotal)
             }
         } finally {
             closeAndWipeSession()
+            activeCampaignId = -1L
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
+    }
+
+    private fun loadOrBuildRemainingTasks(campaignId: Long): List<QueueTaskItem> {
+        val existing = readRemainingTasksFromDb(campaignId)
+        if (existing.isNotEmpty()) return existing
+
+        val groups = db.getSelectedGroups()
+        val maxAcc = session.getMaxAccounts()
+        val allowPages = session.isPagePostingEnabled()
+        val accountsQueue = db.getAllAccounts()
+            .take(maxAcc)
+            .filter { acc ->
+                acc.status != "needs_update" &&
+                    (acc.publishPersonal || (allowPages && acc.pages.any { it.isEnabled }))
+            }
+
+        val built = mutableListOf<QueueTaskItem>()
+        var seq = 1
+        for (account in accountsQueue) {
+            val identities = mutableListOf<Pair<String, String>>() // label to pageId
+            if (account.publishPersonal) {
+                identities.add("الحساب الشخصي (${account.name})" to "")
+            }
+            if (allowPages) {
+                for (page in account.pages.filter { it.isEnabled }) {
+                    identities.add("صفحة: ${page.pageName}" to page.pageId)
+                }
+            }
+            for ((label, pid) in identities) {
+                for (grp in groups) {
+                    built.add(
+                        QueueTaskItem(
+                            taskId = "t_${campaignId}_${seq++}_${grp.groupId}",
+                            accountId = account.id,
+                            fbUserId = account.fbUserId,
+                            accountName = account.name,
+                            identityLabel = label,
+                            pageId = pid,
+                            groupId = grp.groupId,
+                            groupName = grp.name,
+                            groupUrl = grp.url
+                        )
+                    )
+                }
+            }
+        }
+
+        saveRemainingTasksToDb(campaignId, built)
+        return built
+    }
+
+    private fun readRemainingTasksFromDb(campaignId: Long): List<QueueTaskItem> {
+        val extra = db.getRowExtraObject("campaigns", campaignId)
+        val arr = extra.optJSONArray("remaining_tasks") ?: return emptyList()
+        val list = mutableListOf<QueueTaskItem>()
+        for (i in 0 until arr.length()) {
+            arr.optJSONObject(i)?.let { list.add(QueueTaskItem.fromJson(it)) }
+        }
+        return list
+    }
+
+    private fun saveRemainingTasksToDb(campaignId: Long, tasks: List<QueueTaskItem>) {
+        val arr = JSONArray()
+        tasks.forEach { arr.put(it.toJson()) }
+        db.setRowExtraField("campaigns", campaignId, "remaining_tasks", arr)
+    }
+
+    private fun removeTaskFromQueue(campaignId: Long, taskId: String) {
+        val updated = readRemainingTasksFromDb(campaignId).filterNot { it.taskId == taskId }
+        saveRemainingTasksToDb(campaignId, updated)
+    }
+
+    private fun removeAccountTasksFromQueue(campaignId: Long, accountId: Long) {
+        val updated = readRemainingTasksFromDb(campaignId).filterNot { it.accountId == accountId }
+        saveRemainingTasksToDb(campaignId, updated)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -293,19 +505,25 @@ class PublishForegroundService : Service() {
             val trimmed = part.trim()
             if (trimmed.contains("=")) {
                 cm.setCookie("https://.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
-                cm.setCookie("https://m.facebook.com", "$trimmed; Path=/")
-                cm.setCookie("https://mbasic.facebook.com", "$trimmed; Path=/")
+                cm.setCookie("https://www.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
+                cm.setCookie("https://m.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
             }
         }
         cm.flush()
 
         hiddenWebView = WebView(applicationContext).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.userAgentString =
-                "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                userAgentString = DESKTOP_UA
+            }
         }
-        delay(1200L)
+        hiddenWebView?.let { cm.setAcceptThirdPartyCookies(it, true) }
+        delay(1500L)
     }
 
     private suspend fun closeAndWipeSession() {
@@ -329,26 +547,26 @@ class PublishForegroundService : Service() {
 
     private suspend fun publishSinglePost(
         account: FbAccountItem,
-        identity: IdentityTask,
-        group: FbGroupItem,
+        task: QueueTaskItem,
         postText: String
     ): PostOutcome {
         val wv = hiddenWebView ?: return PostOutcome.AccountFatalError("تعذر تهيئة متصفح الجلسة")
-        val targetUrl = if (group.url.startsWith("http")) {
-            group.url.replace("www.facebook.com", "mbasic.facebook.com")
-                .replace("m.facebook.com", "mbasic.facebook.com")
+        val targetUrl = if (task.groupUrl.startsWith("http")) {
+            task.groupUrl
+                .replace("mbasic.facebook.com", "www.facebook.com")
+                .replace("m.facebook.com", "www.facebook.com")
         } else {
-            "https://mbasic.facebook.com/groups/${group.groupId}"
+            "https://www.facebook.com/groups/${task.groupId}/"
         }
 
-        val pageResult = withTimeoutOrNull(25_000L) {
+        val pageResult = withTimeoutOrNull(38_000L) {
             val deferred = CompletableDeferred<PostOutcome>()
-            var submitted = false
+            var startedPosting = false
 
             wv.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     val u = url ?: ""
-                    if (u.contains("login.php") || u.contains("checkpoint") || u.contains("recover")) {
+                    if (u.contains("login.php") || u.contains("/login") || u.contains("checkpoint") || u.contains("recover")) {
                         if (!deferred.isCompleted) {
                             deferred.complete(
                                 PostOutcome.AccountFatalError("انتهت صلاحية الجلسة أو الحساب مقيد (Checkpoint)")
@@ -357,14 +575,11 @@ class PublishForegroundService : Service() {
                         return
                     }
 
-                    if (!submitted) {
-                        submitted = true
-                        val escapedText = postText
-                            .replace("\\", "\\\\")
-                            .replace("\"", "\\\"")
-                            .replace("\n", "\\n")
-                        val pageIdVal = identity.pageId ?: ""
+                    if (!startedPosting) {
+                        startedPosting = true
+                        val escapedText = JSONObject.quote(postText)
 
+                        // الخطوة 1: فتح مربع إنشاء المنشور في واجهة فيسبوك الحديثة
                         Handler(Looper.getMainLooper()).postDelayed({
                             view?.evaluateJavascript(
                                 """
@@ -374,47 +589,108 @@ class PublishForegroundService : Service() {
                                         bodyTxt.indexOf('account has been locked') !== -1 || bodyTxt.indexOf('تم قفل حسابك') !== -1) {
                                         return 'FATAL_BAN';
                                     }
-                                    var ta = document.querySelector('textarea[name="xc_message"], textarea');
-                                    var btn = document.querySelector('input[name="view_post"], button[type="submit"]');
-                                    if (!ta || !btn) {
-                                        return 'NO_BOX';
-                                    }
-                                    var form = ta.closest('form');
-                                    var pid = "$pageIdVal";
-                                    if (form && pid.length > 0) {
-                                        var avInput = form.querySelector('input[name="av"]');
-                                        if (!avInput) {
-                                            avInput = document.createElement('input');
-                                            avInput.type = 'hidden';
-                                            avInput.name = 'av';
-                                            form.appendChild(avInput);
+                                    var triggers = Array.from(document.querySelectorAll('[role="button"], span, div'));
+                                    for (var i = 0; i < triggers.length; i++) {
+                                        var txt = (triggers[i].innerText || '').trim();
+                                        if (txt === 'اكتب شيئاً...' || txt === 'اكتب شيئا...' || txt === 'بم تفكر؟' ||
+                                            txt === 'Write something...' || txt.indexOf('Create a public post') !== -1 ||
+                                            txt.indexOf('إنشاء منشور') !== -1) {
+                                            triggers[i].click();
+                                            return 'OPENED_COMPOSER';
                                         }
-                                        avInput.value = pid;
                                     }
-                                    ta.value = "$escapedText";
-                                    btn.click();
-                                    return 'SUBMITTED';
+                                    var existingBox = document.querySelector('[role="textbox"][contenteditable="true"], textarea[name="xc_message"]');
+                                    if (existingBox) return 'ALREADY_OPEN';
+                                    return 'NO_TRIGGER';
                                 })();
                                 """.trimIndent()
-                            ) { evalRes ->
-                                val cleanRes = evalRes?.trim('"') ?: ""
-                                if (cleanRes == "FATAL_BAN") {
+                            ) { openRes ->
+                                val cleanOpen = openRes?.trim('"') ?: ""
+                                if (cleanOpen == "FATAL_BAN") {
                                     if (!deferred.isCompleted) {
                                         deferred.complete(PostOutcome.AccountFatalError("تم رصد حظر أو تقييد نشر على الحساب"))
                                     }
-                                } else if (cleanRes == "NO_BOX") {
-                                    if (!deferred.isCompleted) {
-                                        deferred.complete(PostOutcome.GroupMinorError("صندوق النشر غير متاح في هذا الكروب"))
-                                    }
-                                } else {
-                                    Handler(Looper.getMainLooper()).postDelayed({
-                                        if (!deferred.isCompleted) {
-                                            deferred.complete(PostOutcome.Success)
-                                        }
-                                    }, 3500L)
+                                    return@evaluateJavascript
                                 }
+                                if (cleanOpen == "NO_TRIGGER") {
+                                    if (!deferred.isCompleted) {
+                                        deferred.complete(PostOutcome.GroupMinorError("صندوق النشر غير متاح في هذا الكروب (قد يتطلب انضماماً أو موافقة)"))
+                                    }
+                                    return@evaluateJavascript
+                                }
+
+                                // الخطوة 2: إدخال النص داخل محرر فيسبوك
+                                Handler(Looper.getMainLooper()).postDelayed({
+                                    view.evaluateJavascript(
+                                        """
+                                        (function() {
+                                            var textToPost = $escapedText;
+                                            var boxes = Array.from(document.querySelectorAll('[role="dialog"] [role="textbox"][contenteditable="true"], [role="textbox"][contenteditable="true"]'));
+                                            var box = boxes.length > 0 ? boxes[boxes.length - 1] : null;
+                                            if (!box) {
+                                                var ta = document.querySelector('textarea[name="xc_message"], textarea');
+                                                if (!ta) return 'NO_EDITOR';
+                                                ta.focus();
+                                                ta.value = textToPost;
+                                                ta.dispatchEvent(new Event('input', { bubbles: true }));
+                                                return 'TYPED_TEXTAREA';
+                                            }
+                                            box.focus();
+                                            document.execCommand('selectAll', false, null);
+                                            document.execCommand('insertText', false, textToPost);
+                                            box.dispatchEvent(new InputEvent('input', { bubbles: true, data: textToPost, inputType: 'insertText' }));
+                                            return 'TYPED_RICH';
+                                        })();
+                                        """.trimIndent()
+                                    ) { typeRes ->
+                                        val cleanType = typeRes?.trim('"') ?: ""
+                                        if (cleanType == "NO_EDITOR") {
+                                            if (!deferred.isCompleted) {
+                                                deferred.complete(PostOutcome.GroupMinorError("تعذر فتح محرر الكتابة في الكروب"))
+                                            }
+                                            return@evaluateJavascript
+                                        }
+
+                                        // الخطوة 3: الضغط على زر «نشر / Post»
+                                        Handler(Looper.getMainLooper()).postDelayed({
+                                            view.evaluateJavascript(
+                                                """
+                                                (function() {
+                                                    var scope = document.querySelector('[role="dialog"]') || document;
+                                                    var btns = Array.from(scope.querySelectorAll('[role="button"], button, input[type="submit"]'));
+                                                    for (var i = 0; i < btns.length; i++) {
+                                                        var b = btns[i];
+                                                        var label = (b.getAttribute('aria-label') || b.innerText || b.value || '').trim();
+                                                        if (label === 'نشر' || label === 'Post') {
+                                                            if (b.getAttribute('aria-disabled') === 'true' || b.disabled) {
+                                                                return 'BTN_DISABLED';
+                                                            }
+                                                            b.click();
+                                                            return 'CLICKED_POST';
+                                                        }
+                                                    }
+                                                    return 'NO_POST_BTN';
+                                                })();
+                                                """.trimIndent()
+                                            ) { clickRes ->
+                                                val cleanClick = clickRes?.trim('"') ?: ""
+                                                if (cleanClick == "CLICKED_POST") {
+                                                    Handler(Looper.getMainLooper()).postDelayed({
+                                                        if (!deferred.isCompleted) {
+                                                            deferred.complete(PostOutcome.Success)
+                                                        }
+                                                    }, 4500L)
+                                                } else {
+                                                    if (!deferred.isCompleted) {
+                                                        deferred.complete(PostOutcome.GroupMinorError("تعذر الضغط على زر النشر ($cleanClick)"))
+                                                    }
+                                                }
+                                            }
+                                        }, 1800L)
+                                    }
+                                }, 2500L)
                             }
-                        }, 1200L)
+                        }, 3000L)
                     }
                 }
             }
@@ -423,12 +699,6 @@ class PublishForegroundService : Service() {
         }
 
         return pageResult ?: PostOutcome.GroupMinorError("انتهت مهلة تحميل صفحة الكروب")
-    }
-
-    private fun stopEverything(reason: String) {
-        workerJob?.cancel()
-        updateNotification(reason)
-        stopSelf()
     }
 
     private fun createNotificationChannel() {
