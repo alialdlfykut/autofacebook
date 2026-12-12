@@ -120,7 +120,6 @@ object ApiClient {
             if (res.optBoolean("ok", false)) {
                 return res
             }
-            // إذا كان الرفض صريحاً من السيرفر (انتهاء اشتراك / إيقاف من اللوحة) نوقف الحملة فوراً
             if (!res.optBoolean("network_error", false)) {
                 return res
             }
@@ -141,6 +140,7 @@ object ApiClient {
                 requestMethod = "GET"
                 connectTimeout = 25000
                 readTimeout = 25000
+                useCaches = false
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("User-Agent", "AutoFB-Android/1.0")
                 setRequestProperty("Connection", "close")
