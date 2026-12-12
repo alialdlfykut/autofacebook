@@ -63,6 +63,8 @@ class LocalDbHelper(context: Context) :
         @Volatile
         private var instance: LocalDbHelper? = null
 
+        var lastDbError: String = ""
+
         fun getInstance(context: Context): LocalDbHelper {
             return instance ?: synchronized(this) {
                 instance ?: LocalDbHelper(context).also { instance = it }
@@ -161,15 +163,42 @@ class LocalDbHelper(context: Context) :
         )
     }
 
-    private fun getExistingColumns(db: SQLiteDatabase, table: String): Set<String> {
-        val cols = mutableSetOf<String>()
+    private data class ColumnMeta(
+        val name: String,
+        val type: String,
+        val notNull: Boolean,
+        val defaultValue: String?,
+        val primaryKey: Boolean
+    )
+
+    private fun getTableSchema(db: SQLiteDatabase, table: String): List<ColumnMeta> {
+        val list = mutableListOf<ColumnMeta>()
         db.rawQuery("PRAGMA table_info($table)", null).use { c ->
             val nameIdx = c.getColumnIndex("name")
+            val typeIdx = c.getColumnIndex("type")
+            val notNullIdx = c.getColumnIndex("notnull")
+            val dfltIdx = c.getColumnIndex("dflt_value")
+            val pkIdx = c.getColumnIndex("pk")
             while (c.moveToNext()) {
-                if (nameIdx >= 0) cols.add(c.getString(nameIdx).lowercase())
+                val colName = if (nameIdx >= 0) c.getString(nameIdx) ?: "" else ""
+                if (colName.isNotEmpty()) {
+                    list.add(
+                        ColumnMeta(
+                            name = colName,
+                            type = if (typeIdx >= 0) (c.getString(typeIdx) ?: "").uppercase() else "",
+                            notNull = if (notNullIdx >= 0) c.getInt(notNullIdx) == 1 else false,
+                            defaultValue = if (dfltIdx >= 0) c.getString(dfltIdx) else null,
+                            primaryKey = if (pkIdx >= 0) c.getInt(pkIdx) > 0 else false
+                        )
+                    )
+                }
             }
         }
-        return cols
+        return list
+    }
+
+    private fun getExistingColumns(db: SQLiteDatabase, table: String): Set<String> {
+        return getTableSchema(db, table).map { it.name.lowercase() }.toSet()
     }
 
     private fun ensureColumn(db: SQLiteDatabase, table: String, colName: String, colDef: String) {
@@ -191,7 +220,6 @@ class LocalDbHelper(context: Context) :
         ensureColumn(db, "accounts", "publish_personal", "INTEGER DEFAULT 1")
         ensureColumn(db, "accounts", "created_at", "INTEGER DEFAULT 0")
 
-        // مزامنة جدول account_pages وربطه بالعمود القديم account_id إن وُجد
         val pageColsBefore = getExistingColumns(db, "account_pages")
         ensureColumn(db, "account_pages", "account_db_id", "INTEGER DEFAULT 0")
         ensureColumn(db, "account_pages", "page_id", "TEXT DEFAULT ''")
@@ -516,9 +544,10 @@ class LocalDbHelper(context: Context) :
         val db = writableDatabase
         createTables(db)
         migrateAllTables(db)
-        val existingCols = getExistingColumns(db, "campaigns")
+        val schema = getTableSchema(db, "campaigns")
         val now = System.currentTimeMillis()
         val mediaJson = JSONArray(mediaPaths).toString()
+        val intervalMins = (intervalSeconds / 60).coerceAtLeast(1)
 
         var totalTasks = 0
         runCatching {
@@ -526,24 +555,65 @@ class LocalDbHelper(context: Context) :
             totalTasks = obj.optJSONArray("remaining_tasks")?.length() ?: 0
         }
 
-        val cv = ContentValues().apply {
-            if (existingCols.contains("title")) put("title", title)
-            if (existingCols.contains("name")) put("name", title)
-            if (existingCols.contains("post_text")) put("post_text", postText)
-            if (existingCols.contains("text")) put("text", postText)
-            if (existingCols.contains("content")) put("content", postText)
-            if (existingCols.contains("media_paths")) put("media_paths", mediaJson)
-            if (existingCols.contains("media_json")) put("media_json", mediaJson)
-            if (existingCols.contains("interval_seconds")) put("interval_seconds", intervalSeconds)
-            if (existingCols.contains("interval_min")) put("interval_min", (intervalSeconds / 60).coerceAtLeast(1))
-            if (existingCols.contains("status")) put("status", "running")
-            if (existingCols.contains("sent_count")) put("sent_count", 0)
-            if (existingCols.contains("failed_count")) put("failed_count", 0)
-            if (existingCols.contains("total_target")) put("total_target", totalTasks)
-            if (existingCols.contains("extra_json")) put("extra_json", extraJson)
-            if (existingCols.contains("created_at")) put("created_at", now)
+        val cv = ContentValues()
+        for (col in schema) {
+            if (col.primaryKey) continue
+            val key = col.name
+            val lower = key.lowercase()
+
+            when {
+                lower in listOf("title", "name", "campaign_name", "campaign_title") ->
+                    cv.put(key, title)
+
+                lower in listOf("post_text", "text", "content", "body", "message", "post_content") ->
+                    cv.put(key, postText)
+
+                lower in listOf("media_paths", "media_json", "media", "images", "attachments", "media_uris") ->
+                    cv.put(key, mediaJson)
+
+                lower in listOf("interval_seconds", "delay_seconds", "wait_seconds") ->
+                    cv.put(key, intervalSeconds)
+
+                lower in listOf("interval_min", "interval_minutes", "delay_min", "min_delay", "max_delay") ->
+                    cv.put(key, intervalMins)
+
+                lower in listOf("status", "state") ->
+                    cv.put(key, "running")
+
+                lower in listOf("sent_count", "success_count", "published_count", "completed_count") ->
+                    cv.put(key, 0)
+
+                lower in listOf("failed_count", "fail_count", "error_count") ->
+                    cv.put(key, 0)
+
+                lower in listOf("total_target", "total_count", "target_count", "total_posts") ->
+                    cv.put(key, totalTasks)
+
+                lower in listOf("extra_json", "meta_json", "config_json", "settings_json", "tasks_json") ->
+                    cv.put(key, extraJson)
+
+                lower in listOf("created_at", "updated_at", "timestamp", "start_time") ->
+                    cv.put(key, now)
+
+                col.notNull && col.defaultValue == null -> {
+                    val t = col.type
+                    when {
+                        t.contains("INT") -> cv.put(key, 0)
+                        t.contains("REAL") || t.contains("FLOA") || t.contains("DOUB") -> cv.put(key, 0.0)
+                        lower.endsWith("_json") || lower.contains("list") || lower.contains("array") -> cv.put(key, "[]")
+                        else -> cv.put(key, "")
+                    }
+                }
+            }
         }
-        return db.insert("campaigns", null, cv)
+
+        return try {
+            lastDbError = ""
+            db.insertOrThrow("campaigns", null, cv)
+        } catch (e: Throwable) {
+            lastDbError = e.message ?: e.toString()
+            -1L
+        }
     }
 
     fun getAllCampaigns(): List<CampaignItem> {
