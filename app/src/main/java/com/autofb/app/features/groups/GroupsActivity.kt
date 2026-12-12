@@ -26,7 +26,7 @@ class GroupsActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_groups)
 
-        db = LocalDbHelper(this)
+        db = LocalDbHelper.getInstance(this)
         tvCount = findViewById(R.id.tvGroupsCount)
         container = findViewById(R.id.llGroupsContainer)
 
@@ -36,7 +36,7 @@ class GroupsActivity : AppCompatActivity() {
                 Toast.makeText(this, "أضف حساب فيسبوك أولاً من قسم إدارة الحسابات.", Toast.LENGTH_LONG).show()
                 return@setOnClickListener
             }
-            val names = accs.map { it.fbName }.toTypedArray()
+            val names = accs.map { it.name }.toTypedArray()
             AlertDialog.Builder(this)
                 .setTitle("اختر الحساب لسحب كروباته")
                 .setItems(names) { _, which ->
@@ -59,9 +59,12 @@ class GroupsActivity : AppCompatActivity() {
                     val lines = input.text.toString().lines()
                     var added = 0
                     for (line in lines) {
-                        if (db.addGroup(0L, line, "كروب مضاف يدوياً", "open_public")) added++
+                        val parsed = parseGroupUrl(line) ?: continue
+                        val (slug, cleanUrl) = parsed
+                        db.insertOrUpdateGroup(slug, "كروب ($slug)", cleanUrl, "رابط يدوي")
+                        added++
                     }
-                    Toast.makeText(this, "تمت إضافة $added كروب جديد.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "تمت إضافة $added كروب.", Toast.LENGTH_SHORT).show()
                     renderGroups()
                 }
                 .setNegativeButton("إلغاء", null)
@@ -74,9 +77,22 @@ class GroupsActivity : AppCompatActivity() {
         renderGroups()
     }
 
+    private fun parseGroupUrl(raw: String): Pair<String, String>? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val regex = Regex("""facebook\.com/groups/([^/?&#\s]+)""", RegexOption.IGNORE_CASE)
+        val match = regex.find(trimmed)
+        val slug = match?.groupValues?.getOrNull(1)?.trim()
+            ?: trimmed.takeIf { !it.contains(" ") && !it.contains("/") && it.length >= 3 }
+            ?: return null
+        val bad = setOf("joins", "feed", "discover", "create", "search", "notifications", "category")
+        if (slug.lowercase() in bad) return null
+        return slug to "https://m.facebook.com/groups/$slug"
+    }
+
     private fun renderGroups() {
         val groups = db.getAllGroups()
-        val enabledCnt = groups.count { it.isEnabled }
+        val enabledCnt = groups.count { it.isSelected }
         tvCount.text = "إجمالي الكروبات: ${groups.size} (المفعّلة للنشر: $enabledCnt)"
 
         container.removeAllViews()
@@ -114,13 +130,13 @@ class GroupsActivity : AppCompatActivity() {
             }
 
             val tvName = TextView(this).apply {
-                text = g.groupName
+                text = g.name
                 textSize = 15f
                 setTextColor(ContextCompat.getColor(context, R.color.text_primary))
                 setTypeface(null, android.graphics.Typeface.BOLD)
             }
             val tvType = TextView(this).apply {
-                text = if (g.sourceType == "account") "كروب حساب" else "كروب رابط يدوي"
+                text = if (g.category == "رابط يدوي") "كروب رابط يدوي" else "كروب حساب (${g.category})"
                 textSize = 12f
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             }
@@ -128,10 +144,11 @@ class GroupsActivity : AppCompatActivity() {
             infoCol.addView(tvType)
 
             val sw = SwitchMaterial(this).apply {
-                isChecked = g.isEnabled
+                isChecked = g.isSelected
                 setOnCheckedChangeListener { _, isChecked ->
-                    db.toggleGroup(g.id, isChecked)
-                    tvCount.text = "إجمالي الكروبات: ${groups.size} (المفعّلة للنشر: ${db.getAllGroups().count { it.isEnabled }})"
+                    db.setGroupSelected(g.id, isChecked)
+                    val newCnt = db.getAllGroups().count { it.isSelected }
+                    tvCount.text = "إجمالي الكروبات: ${groups.size} (المفعّلة للنشر: $newCnt)"
                 }
             }
 
