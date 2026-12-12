@@ -34,6 +34,9 @@ class FbLoginActivity : AppCompatActivity() {
         const val EXTRA_RAW_COOKIES = "raw_cookies"
         const val EXTRA_ACCOUNT_ID = "account_id"
         const val EXTRA_NOTE = "account_note"
+
+        private const val DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     }
 
     private lateinit var webView: WebView
@@ -89,7 +92,7 @@ class FbLoginActivity : AppCompatActivity() {
                 else -> {
                     stage = "auth"
                     tvStatus.text = "سجّل الدخول بحساب فيسبوك (سيتم إغلاق الجلسة وحفظها خاملة تلقائياً)"
-                    webView.loadUrl("https://m.facebook.com/login.php")
+                    webView.loadUrl("https://www.facebook.com/login.php")
                 }
             }
         }
@@ -100,9 +103,13 @@ class FbLoginActivity : AppCompatActivity() {
         val ws: WebSettings = webView.settings
         ws.javaScriptEnabled = true
         ws.domStorageEnabled = true
-        ws.userAgentString =
-            "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+        ws.databaseEnabled = true
+        ws.useWideViewPort = true
+        ws.loadWithOverviewMode = true
+        ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        ws.userAgentString = DESKTOP_UA
 
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
         webView.addJavascriptInterface(ExtractorBridge(), "AndroidFbExtractor")
 
         webView.webChromeClient = object : WebChromeClient() {
@@ -119,17 +126,19 @@ class FbLoginActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 val currentUrl = url ?: ""
-                val rawCookie = CookieManager.getInstance().getCookie("https://m.facebook.com") ?: ""
+                val rawCookie = CookieManager.getInstance().getCookie("https://www.facebook.com")
+                    ?: CookieManager.getInstance().getCookie("https://m.facebook.com")
+                    ?: ""
 
                 if (stage == "auth") {
                     val uid = extractCookieValue(rawCookie, "c_user")
                     val xs = extractCookieValue(rawCookie, "xs")
-                    if (uid.isNotEmpty() && xs.isNotEmpty() && !currentUrl.contains("login.php") && !currentUrl.contains("checkpoint")) {
+                    if (uid.isNotEmpty() && xs.isNotEmpty() && !currentUrl.contains("login.php") && !currentUrl.contains("/login") && !currentUrl.contains("checkpoint")) {
                         capturedUserId = uid
                         capturedCookies = rawCookie
                         stage = "profile"
                         tvStatus.text = "تم التقاط الجلسة.. جاري استخراج الاسم والصفحات المرتبطة..."
-                        webView.loadUrl("https://mbasic.facebook.com/me")
+                        webView.loadUrl("https://www.facebook.com/me")
                     } else if (currentUrl.contains("checkpoint")) {
                         tvStatus.text = "⚠️ الحساب يتطلب تأكيد أمان (Checkpoint)، أكمل التحقق للمتابعة"
                     }
@@ -137,7 +146,7 @@ class FbLoginActivity : AppCompatActivity() {
                 }
 
                 if (stage == "profile") {
-                    if (currentUrl.contains("login.php") || currentUrl.contains("checkpoint")) {
+                    if (currentUrl.contains("login.php") || currentUrl.contains("/login") || currentUrl.contains("checkpoint")) {
                         Toast.makeText(this@FbLoginActivity, "الجلسة منتهية أو مقيدة، يرجى تحديث الحساب", Toast.LENGTH_LONG).show()
                         finishWithCleanup(Activity.RESULT_CANCELED)
                         return
@@ -147,15 +156,18 @@ class FbLoginActivity : AppCompatActivity() {
                             """
                             (function() {
                                 var t = document.title || '';
-                                t = t.replace('| Facebook', '').replace('- Facebook', '').trim();
-                                var h = document.querySelector('strong, h1, h3');
+                                t = t.replace('| Facebook', '').replace('- Facebook', '').replace(/^\(\d+\)\s*/, '').trim();
+                                var h = document.querySelector('h1');
                                 var best = (h && h.innerText && h.innerText.trim().length > 1) ? h.innerText.trim() : t;
+                                if (!best || best.indexOf('غير مدعوم') !== -1 || best.toLowerCase().indexOf('unsupported') !== -1 || best === 'Facebook') {
+                                    best = '';
+                                }
                                 AndroidFbExtractor.onProfileExtracted(best);
                             })();
                             """.trimIndent(),
                             null
                         )
-                    }, 900)
+                    }, 1800)
                     return
                 }
 
@@ -178,7 +190,8 @@ class FbLoginActivity : AppCompatActivity() {
                                         var lower = text.toLowerCase();
                                         if (lower.indexOf('إنشاء') === -1 && lower.indexOf('create') === -1 &&
                                             lower.indexOf('دعوة') === -1 && lower.indexOf('invite') === -1 &&
-                                            lower.indexOf('تبديل') === -1 && lower.indexOf('switch') === -1) {
+                                            lower.indexOf('تبديل') === -1 && lower.indexOf('switch') === -1 &&
+                                            lower.indexOf('غير مدعوم') === -1) {
                                             seen[pid] = true;
                                             results.push({id: pid, name: text});
                                         }
@@ -189,7 +202,7 @@ class FbLoginActivity : AppCompatActivity() {
                             """.trimIndent(),
                             null
                         )
-                    }, 1200)
+                    }, 2000)
                 }
             }
         }
@@ -203,14 +216,14 @@ class FbLoginActivity : AppCompatActivity() {
             val trimmed = p.trim()
             if (trimmed.contains("=")) {
                 cm.setCookie("https://.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
-                cm.setCookie("https://m.facebook.com", "$trimmed; Path=/")
-                cm.setCookie("https://mbasic.facebook.com", "$trimmed; Path=/")
+                cm.setCookie("https://www.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
+                cm.setCookie("https://m.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
             }
         }
         cm.flush()
         stage = "profile"
         tvStatus.text = "جاري التحقق من الكوكيز واستخراج الاسم والصفحات..."
-        webView.loadUrl("https://mbasic.facebook.com/me")
+        webView.loadUrl("https://www.facebook.com/me")
     }
 
     inner class ExtractorBridge {
@@ -222,7 +235,7 @@ class FbLoginActivity : AppCompatActivity() {
                 capturedName = cleanName
                 stage = "pages"
                 tvStatus.text = "تم التعرف على: $cleanName — جاري استخراج الصفحات المرتبطة..."
-                webView.loadUrl("https://mbasic.facebook.com/pages/?category=your_pages")
+                webView.loadUrl("https://www.facebook.com/pages/?category=your_pages")
             }
         }
 
@@ -251,23 +264,24 @@ class FbLoginActivity : AppCompatActivity() {
     private fun verifySeatAndSave() {
         val existingAcc = if (targetAccountId > 0L) db.getAccountById(targetAccountId) else db.getAccountByFbId(capturedUserId)
         val finalNote = if (initialNote.isNotEmpty()) initialNote else (existingAcc?.note ?: "")
-        val finalName = if (capturedName.isNotEmpty() && capturedName != "Facebook") {
+        val oldValidName = existingAcc?.name?.takeIf {
+            it.isNotBlank() && !it.contains("غير مدعوم") && !it.equals("Facebook", ignoreCase = true)
+        }
+        val finalName = if (capturedName.isNotEmpty() && capturedName != "Facebook" && !capturedName.contains("غير مدعوم")) {
             capturedName
         } else {
-            existingAcc?.name ?: "حساب ($capturedUserId)"
+            oldValidName ?: "حساب ($capturedUserId)"
         }
 
         val boundIds = session.getBoundFbIds()
         val isAlreadyBound = boundIds.contains(capturedUserId)
         val isSeatsFull = boundIds.size >= session.getMaxAccounts()
 
-        // 1. إذا كان نفس الـ ID مسجلاً مسبقاً على السيرفر -> تحديث مجاني بدون خصم تبديل
         if (isAlreadyBound) {
             executeServerBind(finalName, finalNote, confirmSwap = false)
             return
         }
 
-        // 2. إذا امتلأت مقاعد الباقة والحساب جديد -> تأكيد خصم 1 من رصيد التبديل
         if (isSeatsFull) {
             val remSwaps = session.getRemainingSwaps()
             if (remSwaps <= 0) {
@@ -300,7 +314,6 @@ class FbLoginActivity : AppCompatActivity() {
             return
         }
 
-        // 3. يوجد مقعد فارغ متاح ضمن الباقة
         executeServerBind(finalName, finalNote, confirmSwap = false)
     }
 
