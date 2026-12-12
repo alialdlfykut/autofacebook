@@ -12,15 +12,15 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.app.NotificationCompat
 import com.autofb.app.R
+import com.autofb.app.core.api.ApiClient
 import com.autofb.app.core.storage.FbAccountItem
 import com.autofb.app.core.storage.FbGroupItem
 import com.autofb.app.core.storage.LocalDbHelper
+import com.autofb.app.core.storage.SessionManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -38,6 +38,7 @@ class PublishForegroundService : Service() {
     companion object {
         const val ACTION_START = "com.autofb.app.ACTION_START_PUBLISH"
         const val ACTION_STOP = "com.autofb.app.ACTION_STOP_PUBLISH"
+        const val ACTION_SHUTDOWN_APP = "com.autofb.app.ACTION_SHUTDOWN_APP"
         const val EXTRA_CAMPAIGN_ID = "campaign_id"
         const val EXTRA_POST_TEXT = "post_text"
         const val EXTRA_MEDIA_URIS = "media_uris"
@@ -50,6 +51,7 @@ class PublishForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var workerJob: Job? = null
     private lateinit var db: LocalDbHelper
+    private lateinit var session: SessionManager
     private var hiddenWebView: WebView? = null
 
     private data class IdentityTask(
@@ -66,12 +68,14 @@ class PublishForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         db = LocalDbHelper.getInstance(this)
+        session = SessionManager(this)
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopEverything("تم إيقاف الحملة يدوياً")
+        if (intent?.action == ACTION_STOP || intent?.action == ACTION_SHUTDOWN_APP) {
+            session.clearInMemoryVerification()
+            stopEverything("تم إيقاف الحملة وإغلاق المحرك")
             return START_NOT_STICKY
         }
 
@@ -79,7 +83,7 @@ class PublishForegroundService : Service() {
         val postText = intent?.getStringExtra(EXTRA_POST_TEXT) ?: ""
         val intervalSec = intent?.getIntExtra(EXTRA_INTERVAL_SEC, 30) ?: 30
 
-        startForeground(NOTIF_ID, buildNotification("جاري تجهيز طابور النشر المتتابع..."))
+        startForeground(NOTIF_ID, buildNotification("جاري التحقق من الترخيص وتجهيز الطابور..."))
 
         workerJob?.cancel()
         workerJob = serviceScope.launch {
@@ -94,36 +98,104 @@ class PublishForegroundService : Service() {
         postText: String,
         intervalSec: Int
     ) {
-        val groups = withContext(Dispatchers.IO) { db.getSelectedGroups() }
-        val accountsQueue = withContext(Dispatchers.IO) {
-            db.getAllAccounts().filter { acc ->
-                acc.status != "needs_update" && (acc.publishPersonal || acc.pages.any { it.isEnabled })
-            }
+        val code = session.getCode()
+        val deviceId = session.getDeviceId()
+        if (code.isEmpty()) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
         }
+
+        val groups = withContext(Dispatchers.IO) { db.getSelectedGroups() }
+        val maxAcc = session.getMaxAccounts()
+        val allowPages = session.isPagePostingEnabled()
+
+        val accountsQueue = withContext(Dispatchers.IO) {
+            db.getAllAccounts()
+                .take(maxAcc)
+                .filter { acc ->
+                    acc.status != "needs_update" &&
+                        (acc.publishPersonal || (allowPages && acc.pages.any { it.isEnabled }))
+                }
+        }
+
+        if (accountsQueue.isEmpty() || groups.isEmpty()) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+
+        val activeIds = accountsQueue.map { it.fbUserId }
+        val includesPages = allowPages && accountsQueue.any { acc -> acc.pages.any { it.isEnabled } }
+
+        // 1. فحص لحظي صارم عند بدء الخدمة (بدون محاولات احتياطية)
+        val startAuth = ApiClient.authorizeCampaign(code, deviceId, activeIds, includesPages)
+        if (!startAuth.optBoolean("ok", false)) {
+            withContext(Dispatchers.IO) {
+                db.updateCampaignProgress(campaignId, "stopped", 0, 0)
+            }
+            updateNotification("⛔ تم إيقاف الحملة: ${startAuth.optString("error", "رفض الترخيص")}")
+            delay(3000L)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        session.applyServerPayload(code, startAuth)
 
         var successTotal = 0
         var failTotal = 0
 
         try {
             for ((accIndex, account) in accountsQueue.withIndex()) {
-                // بناء مهام هذا الحساب فقط (الحساب الشخصي إذا ON + الصفحات التي حالتها ON)
+                // 2. فحص السيرفر أثناء سير الحملة الشغالة (يسمح بـ 5 محاولات إعادة اتصال عند تقطع الإنترنت)
+                if (accIndex > 0) {
+                    val midAuth = ApiClient.verifyDuringCampaign(
+                        code = code,
+                        deviceId = deviceId,
+                        activeFbIds = activeIds,
+                        includesPages = includesPages,
+                        maxRetries = 5
+                    )
+                    if (!midAuth.optBoolean("ok", false)) {
+                        val stopReason = midAuth.optString("error", "تم إيقاف الاشتراك من السيرفر")
+                        withContext(Dispatchers.IO) {
+                            db.addPublishLog(
+                                campaignId,
+                                account.name,
+                                "نظام الحماية",
+                                "-",
+                                "stopped",
+                                "⛔ $stopReason"
+                            )
+                            db.updateCampaignProgress(campaignId, "stopped", successTotal, failTotal)
+                        }
+                        updateNotification("⛔ $stopReason")
+                        delay(3000L)
+                        break
+                    }
+                    session.applyServerPayload(code, midAuth)
+                }
+
+                // إعادة قراءة صلاحية الصفحات الديناميكية من السيرفر لحظياً
+                val currentAllowPages = session.isPagePostingEnabled()
+
                 val identities = mutableListOf<IdentityTask>()
                 if (account.publishPersonal) {
                     identities.add(IdentityTask(label = "الحساب الشخصي (${account.name})", pageId = null))
                 }
-                for (page in account.pages.filter { it.isEnabled }) {
-                    identities.add(IdentityTask(label = "صفحة: ${page.pageName}", pageId = page.pageId))
+                if (currentAllowPages) {
+                    for (page in account.pages.filter { it.isEnabled }) {
+                        identities.add(IdentityTask(label = "صفحة: ${page.pageName}", pageId = page.pageId))
+                    }
                 }
                 if (identities.isEmpty()) continue
 
                 updateNotification("فتح الحساب (${accIndex + 1}/${accountsQueue.size}): ${account.name}")
 
-                // 1. فتح جلسة هذا الحساب فقط وحقن كوكيزه
                 openIsolatedSession(account)
 
                 var accountAborted = false
 
-                // 2. إكمال نشر الحساب الشخصي وصفحاته المفعّلة بالتتابع
                 for (identity in identities) {
                     if (accountAborted) break
 
@@ -167,7 +239,6 @@ class PublishForegroundService : Service() {
                             }
 
                             is PostOutcome.AccountFatalError -> {
-                                // إيقاف فوري لهذا الحساب وصفحاته وطلب تحديثه، ثم الانتقال للتالي
                                 failTotal++
                                 accountAborted = true
                                 withContext(Dispatchers.IO) {
@@ -188,7 +259,6 @@ class PublishForegroundService : Service() {
                     }
                 }
 
-                // 3. إغلاق الحساب الحالي وتصفير الكوكيز تماماً قبل الانتقال للحساب التالي
                 closeAndWipeSession()
 
                 if (accIndex < accountsQueue.lastIndex) {
