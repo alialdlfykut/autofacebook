@@ -52,7 +52,7 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     companion object {
         private const val DB_NAME = "autofb_local.db"
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 5
 
         @Volatile
         private var instance: LocalDbHelper? = null
@@ -131,18 +131,91 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         onCreate(db)
+        migrateLegacyAccountsIfNeeded(db)
+        migrateLegacyGroupsIfNeeded(db)
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (!db.isReadOnly) {
+            migrateLegacyAccountsIfNeeded(db)
+            migrateLegacyGroupsIfNeeded(db)
+        }
+    }
+
+    private fun getColumnNames(db: SQLiteDatabase, tableName: String): Set<String> {
+        val cols = mutableSetOf<String>()
         try {
-            db.execSQL("ALTER TABLE accounts ADD COLUMN note TEXT DEFAULT ''")
+            db.rawQuery("PRAGMA table_info($tableName)", null).use { cur ->
+                val nameIdx = cur.getColumnIndex("name")
+                while (cur.moveToNext()) {
+                    if (nameIdx >= 0) cols.add(cur.getString(nameIdx).lowercase())
+                }
+            }
         } catch (_: Exception) { }
-        try {
-            db.execSQL("ALTER TABLE accounts ADD COLUMN status TEXT DEFAULT 'ready'")
-        } catch (_: Exception) { }
-        try {
-            db.execSQL("ALTER TABLE accounts ADD COLUMN error_reason TEXT DEFAULT ''")
-        } catch (_: Exception) { }
-        try {
-            db.execSQL("ALTER TABLE accounts ADD COLUMN publish_personal INTEGER DEFAULT 1")
-        } catch (_: Exception) { }
+        return cols
+    }
+
+    private fun migrateLegacyAccountsIfNeeded(db: SQLiteDatabase) {
+        val cols = getColumnNames(db, "accounts")
+        if (cols.isEmpty()) return
+
+        if ("fb_user_id" !in cols) {
+            try {
+                db.execSQL("ALTER TABLE accounts ADD COLUMN fb_user_id TEXT DEFAULT ''")
+                if ("fb_uid" in cols) {
+                    db.execSQL("UPDATE accounts SET fb_user_id = fb_uid WHERE fb_user_id = '' OR fb_user_id IS NULL")
+                }
+            } catch (_: Exception) { }
+        }
+        if ("name" !in cols) {
+            try {
+                db.execSQL("ALTER TABLE accounts ADD COLUMN name TEXT DEFAULT ''")
+                if ("fb_name" in cols) {
+                    db.execSQL("UPDATE accounts SET name = fb_name WHERE name = '' OR name IS NULL")
+                }
+            } catch (_: Exception) { }
+        }
+        if ("note" !in cols) {
+            try { db.execSQL("ALTER TABLE accounts ADD COLUMN note TEXT DEFAULT ''") } catch (_: Exception) { }
+        }
+        if ("status" !in cols) {
+            try { db.execSQL("ALTER TABLE accounts ADD COLUMN status TEXT DEFAULT 'ready'") } catch (_: Exception) { }
+        }
+        if ("error_reason" !in cols) {
+            try { db.execSQL("ALTER TABLE accounts ADD COLUMN error_reason TEXT DEFAULT ''") } catch (_: Exception) { }
+        }
+        if ("publish_personal" !in cols) {
+            try { db.execSQL("ALTER TABLE accounts ADD COLUMN publish_personal INTEGER DEFAULT 1") } catch (_: Exception) { }
+        }
+    }
+
+    private fun migrateLegacyGroupsIfNeeded(db: SQLiteDatabase) {
+        val cols = getColumnNames(db, "groups")
+        if (cols.isEmpty()) return
+
+        if ("group_id" !in cols) {
+            try { db.execSQL("ALTER TABLE groups ADD COLUMN group_id TEXT DEFAULT ''") } catch (_: Exception) { }
+        }
+        if ("name" !in cols) {
+            try {
+                db.execSQL("ALTER TABLE groups ADD COLUMN name TEXT DEFAULT ''")
+                if ("group_name" in cols) {
+                    db.execSQL("UPDATE groups SET name = group_name WHERE name = '' OR name IS NULL")
+                }
+            } catch (_: Exception) { }
+        }
+        if ("category" !in cols) {
+            try { db.execSQL("ALTER TABLE groups ADD COLUMN category TEXT DEFAULT 'عام'") } catch (_: Exception) { }
+        }
+        if ("is_selected" !in cols) {
+            try {
+                db.execSQL("ALTER TABLE groups ADD COLUMN is_selected INTEGER DEFAULT 1")
+                if ("is_enabled" in cols) {
+                    db.execSQL("UPDATE groups SET is_selected = is_enabled")
+                }
+            } catch (_: Exception) { }
+        }
     }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -264,10 +337,10 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 val id = cur.getLong(0)
                 return FbAccountItem(
                     id = id,
-                    fbUserId = cur.getString(1),
-                    name = cur.getString(2),
+                    fbUserId = cur.getString(1) ?: "",
+                    name = cur.getString(2) ?: "",
                     note = cur.getString(3) ?: "",
-                    cookies = cur.getString(4),
+                    cookies = cur.getString(4) ?: "",
                     status = cur.getString(5) ?: "ready",
                     errorReason = cur.getString(6) ?: "",
                     publishPersonal = cur.getInt(7) == 1,
@@ -287,10 +360,10 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 val id = cur.getLong(0)
                 return FbAccountItem(
                     id = id,
-                    fbUserId = cur.getString(1),
-                    name = cur.getString(2),
+                    fbUserId = cur.getString(1) ?: "",
+                    name = cur.getString(2) ?: "",
                     note = cur.getString(3) ?: "",
-                    cookies = cur.getString(4),
+                    cookies = cur.getString(4) ?: "",
                     status = cur.getString(5) ?: "ready",
                     errorReason = cur.getString(6) ?: "",
                     publishPersonal = cur.getInt(7) == 1,
@@ -312,10 +385,10 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 list.add(
                     FbAccountItem(
                         id = id,
-                        fbUserId = cur.getString(1),
-                        name = cur.getString(2),
+                        fbUserId = cur.getString(1) ?: "",
+                        name = cur.getString(2) ?: "",
                         note = cur.getString(3) ?: "",
-                        cookies = cur.getString(4),
+                        cookies = cur.getString(4) ?: "",
                         status = cur.getString(5) ?: "ready",
                         errorReason = cur.getString(6) ?: "",
                         publishPersonal = cur.getInt(7) == 1,
@@ -365,9 +438,9 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 list.add(
                     FbGroupItem(
                         id = cur.getLong(0),
-                        groupId = cur.getString(1),
-                        name = cur.getString(2),
-                        url = cur.getString(3),
+                        groupId = cur.getString(1) ?: "",
+                        name = cur.getString(2) ?: "",
+                        url = cur.getString(3) ?: "",
                         category = cur.getString(4) ?: "عام",
                         isSelected = cur.getInt(5) == 1
                     )
@@ -416,8 +489,8 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 list.add(
                     CampaignItem(
                         id = cur.getLong(0),
-                        title = cur.getString(1),
-                        postText = cur.getString(2),
+                        title = cur.getString(1) ?: "",
+                        postText = cur.getString(2) ?: "",
                         mediaPaths = cur.getString(3) ?: "[]",
                         intervalSeconds = cur.getInt(4),
                         status = cur.getString(5) ?: "idle",
