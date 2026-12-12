@@ -16,9 +16,14 @@ import android.webkit.WebViewClient
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import com.autofb.app.R
+import com.autofb.app.core.api.ApiClient
 import com.autofb.app.core.storage.LocalDbHelper
+import com.autofb.app.core.storage.SessionManager
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -35,6 +40,7 @@ class FbLoginActivity : AppCompatActivity() {
     private lateinit var progressBar: ProgressBar
     private lateinit var tvStatus: TextView
     private lateinit var db: LocalDbHelper
+    private lateinit var session: SessionManager
 
     private var mode: String = "login"
     private var incomingCookies: String = ""
@@ -54,6 +60,7 @@ class FbLoginActivity : AppCompatActivity() {
         setContentView(R.layout.activity_fb_login)
 
         db = LocalDbHelper.getInstance(this)
+        session = SessionManager(this)
         webView = findViewById(R.id.webViewFbLogin)
         progressBar = findViewById(R.id.progressFbLogin)
         tvStatus = findViewById(R.id.tvFbLoginStatus)
@@ -236,12 +243,12 @@ class FbLoginActivity : AppCompatActivity() {
                     }
                 } catch (_: Exception) { }
 
-                saveAndCloseCold()
+                verifySeatAndSave()
             }
         }
     }
 
-    private fun saveAndCloseCold() {
+    private fun verifySeatAndSave() {
         val existingAcc = if (targetAccountId > 0L) db.getAccountById(targetAccountId) else db.getAccountByFbId(capturedUserId)
         val finalNote = if (initialNote.isNotEmpty()) initialNote else (existingAcc?.note ?: "")
         val finalName = if (capturedName.isNotEmpty() && capturedName != "Facebook") {
@@ -250,20 +257,98 @@ class FbLoginActivity : AppCompatActivity() {
             existingAcc?.name ?: "حساب ($capturedUserId)"
         }
 
-        val accId = db.upsertAccount(
-            fbUserId = capturedUserId,
-            name = finalName,
-            cookies = capturedCookies,
-            note = finalNote
-        )
-        db.replaceAccountPages(accId, extractedPages.map { it.key to it.value })
+        val boundIds = session.getBoundFbIds()
+        val isAlreadyBound = boundIds.contains(capturedUserId)
+        val isSeatsFull = boundIds.size >= session.getMaxAccounts()
 
-        Toast.makeText(
-            this,
-            "✅ تم حفظ ($finalName) مع ${extractedPages.size} صفحة في وضع خامل",
-            Toast.LENGTH_LONG
-        ).show()
-        finishWithCleanup(Activity.RESULT_OK)
+        // 1. إذا كان نفس الـ ID مسجلاً مسبقاً على السيرفر -> تحديث مجاني بدون خصم تبديل
+        if (isAlreadyBound) {
+            executeServerBind(finalName, finalNote, confirmSwap = false)
+            return
+        }
+
+        // 2. إذا امتلأت مقاعد الباقة والحساب جديد -> تأكيد خصم 1 من رصيد التبديل
+        if (isSeatsFull) {
+            val remSwaps = session.getRemainingSwaps()
+            if (remSwaps <= 0) {
+                AlertDialog.Builder(this)
+                    .setTitle("⛔ نفد رصيد التبديل")
+                    .setMessage("مقاعد باقتك ممتلئة (${session.getMaxAccounts()}) ورصيد التبديل لديك (0). لا يمكن إضافة حساب جديد.")
+                    .setCancelable(false)
+                    .setPositiveButton("إغلاق") { _, _ ->
+                        finishWithCleanup(Activity.RESULT_CANCELED)
+                    }
+                    .show()
+                return
+            }
+
+            AlertDialog.Builder(this)
+                .setTitle("🔄 تأكيد استهلاك رصيد التبديل")
+                .setMessage(
+                    "الحساب ($finalName) جديد ومقاعد باقتك ممتلئة.\n" +
+                    "سيتم خصم (1) من رصيد التبديل المتبقي لديك ($remSwaps من ${session.getTotalSwaps()}).\n\n" +
+                    "هل تريد المتابعة؟"
+                )
+                .setCancelable(false)
+                .setPositiveButton("نعم، استبدل الحساب") { _, _ ->
+                    executeServerBind(finalName, finalNote, confirmSwap = true)
+                }
+                .setNegativeButton("إلغاء") { _, _ ->
+                    finishWithCleanup(Activity.RESULT_CANCELED)
+                }
+                .show()
+            return
+        }
+
+        // 3. يوجد مقعد فارغ متاح ضمن الباقة
+        executeServerBind(finalName, finalNote, confirmSwap = false)
+    }
+
+    private fun executeServerBind(finalName: String, finalNote: String, confirmSwap: Boolean) {
+        tvStatus.text = "جاري تثبيت المقعد في سيرفر الترخيص..."
+        progressBar.visibility = View.VISIBLE
+
+        lifecycleScope.launch {
+            val code = session.getCode()
+            val res = ApiClient.bindOrSwapAccount(
+                code = code,
+                deviceId = session.getDeviceId(),
+                fbUserId = capturedUserId,
+                fbName = finalName,
+                confirmSwap = confirmSwap
+            )
+
+            progressBar.visibility = View.GONE
+            if (!res.optBoolean("ok", false)) {
+                val errMsg = res.optString("error", "رفض السيرفر ربط الحساب.")
+                AlertDialog.Builder(this@FbLoginActivity)
+                    .setTitle("⛔ تعذر ربط الحساب")
+                    .setMessage(errMsg)
+                    .setCancelable(false)
+                    .setPositiveButton("حسناً") { _, _ ->
+                        finishWithCleanup(Activity.RESULT_CANCELED)
+                    }
+                    .show()
+                return@launch
+            }
+
+            session.applyServerPayload(code, res)
+
+            val accId = db.upsertAccount(
+                fbUserId = capturedUserId,
+                name = finalName,
+                cookies = capturedCookies,
+                note = finalNote
+            )
+            db.replaceAccountPages(accId, extractedPages.map { it.key to it.value })
+
+            Toast.makeText(
+                this@FbLoginActivity,
+                "✅ تم حفظ ($finalName) مع ${extractedPages.size} صفحة في وضع خامل",
+                Toast.LENGTH_LONG
+            ).show()
+            finishWithCleanup(Activity.RESULT_OK)
+        }
     }
 
     private fun clearBrowserCookies(onComplete: () -> Unit) {
