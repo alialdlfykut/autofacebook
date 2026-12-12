@@ -28,10 +28,14 @@ import com.autofb.app.R
 import com.autofb.app.core.api.ApiClient
 import com.autofb.app.core.service.PublishForegroundService
 import com.autofb.app.core.storage.FbAccountItem
+import com.autofb.app.core.storage.FbGroupItem
 import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.core.storage.SessionManager
+import com.autofb.app.features.campaigns.CampaignsActivity
 import com.autofb.app.ui.splash.SplashActivity
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 
 class PublishActivity : AppCompatActivity() {
 
@@ -112,7 +116,7 @@ class PublishActivity : AppCompatActivity() {
         etPostText = findViewById<EditText?>(R.id.etPostText)
             ?: EditText(this).apply { hint = "اكتب نص المنشور هنا..." }
         etInterval = findViewById<EditText?>(R.id.etIntervalMin)
-            ?: EditText(this).apply { setText("30") }
+            ?: EditText(this).apply { setText("2") }
         tvMediaCount = findViewById<TextView?>(R.id.tvPublishSummary)
             ?: TextView(this).apply { text = "📎 الوسائط المحددة: 0 ملف" }
         tvGroupsCount = TextView(this).apply { text = "🎯 الكروبات المستهدفة: 0" }
@@ -292,7 +296,7 @@ class PublishActivity : AppCompatActivity() {
 
             if (isFrozenByPlan) {
                 val tvFrozen = TextView(this).apply {
-                    text = "🔒 هذا الحساب مجمد لتجاوزه حد باقتك (${session.getPlanName()}:$maxAcc حسابات)."
+                    text = "🔒 هذا الحساب مجمد لتجاوزه حد باقتك (${session.getPlanName()}: $maxAcc حسابات)."
                     textSize = 12.5f
                     setTextColor(Color.parseColor("#DC2626"))
                     setPadding(8, 10, 8, 10)
@@ -373,6 +377,44 @@ class PublishActivity : AppCompatActivity() {
         }
     }
 
+    private fun buildInitialTasksJson(
+        readyAccounts: List<FbAccountItem>,
+        groups: List<FbGroupItem>,
+        allowPages: Boolean
+    ): JSONArray {
+        val arr = JSONArray()
+        var seq = 1
+        for (account in readyAccounts) {
+            val identities = mutableListOf<Pair<String, String>>()
+            if (account.publishPersonal) {
+                identities.add("الحساب الشخصي (${account.name})" to "")
+            }
+            if (allowPages) {
+                for (page in account.pages.filter { it.isEnabled }) {
+                    identities.add("صفحة: ${page.pageName}" to page.pageId)
+                }
+            }
+            for ((label, pid) in identities) {
+                for (grp in groups) {
+                    arr.put(
+                        JSONObject().apply {
+                            put("task_id", "t_${System.currentTimeMillis()}_${seq++}_${grp.groupId}")
+                            put("account_id", account.id)
+                            put("fb_user_id", account.fbUserId)
+                            put("account_name", account.name)
+                            put("identity_label", label)
+                            put("page_id", pid)
+                            put("group_id", grp.groupId)
+                            put("group_name", grp.name)
+                            put("group_url", grp.url)
+                        }
+                    )
+                }
+            }
+        }
+        return arr
+    }
+
     private fun startSequentialCampaign() {
         val postText = etPostText.text.toString().trim()
         if (postText.isEmpty() && selectedMediaUris.isEmpty()) {
@@ -436,10 +478,27 @@ class PublishActivity : AppCompatActivity() {
 
                 session.applyServerPayload(code, authRes)
 
-                val intervalMinsOrSec = etInterval.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 2
-                val intervalSec = (intervalMinsOrSec * 60).coerceAtLeast(15)
+                val intervalMins = etInterval.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 2
+                val intervalSec = (intervalMins * 60).coerceAtLeast(15)
                 val title = etTitle.text.toString().trim().ifEmpty { "حملة نشر (${readyAccounts.size} حسابات)" }
-                val campaignId = db.insertCampaign(title, postText, selectedMediaUris, intervalSec)
+
+                val initialTasks = buildInitialTasksJson(readyAccounts, groups, allowPages)
+                val extraObj = JSONObject().apply {
+                    put("remaining_tasks", initialTasks)
+                }
+
+                val campaignId = db.insertCampaign(
+                    title = title,
+                    postText = postText,
+                    mediaPaths = selectedMediaUris,
+                    intervalSeconds = intervalSec,
+                    extraJson = extraObj.toString()
+                )
+
+                if (campaignId <= 0L) {
+                    Toast.makeText(this@PublishActivity, "❌ تعذر حفظ الحملة في قاعدة البيانات.", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
 
                 val svcIntent = Intent(this@PublishActivity, PublishForegroundService::class.java).apply {
                     action = PublishForegroundService.ACTION_START
@@ -457,9 +516,12 @@ class PublishActivity : AppCompatActivity() {
 
                 Toast.makeText(
                     this@PublishActivity,
-                    "🚀 بدأ النشر المتتابع (${readyAccounts.size} حسابات في الطابور)",
+                    "🚀 تم إنشاء الحملة وبدأ النشر (${initialTasks.length()} مهمة بالطابور)",
                     Toast.LENGTH_LONG
                 ).show()
+
+                // الانتقال مباشرة لشاشة الحملات والتقارير لمراقبة الحملة والتحكم بها
+                startActivity(Intent(this@PublishActivity, CampaignsActivity::class.java))
                 finish()
             } catch (t: Throwable) {
                 btnLaunchRef?.isEnabled = true
@@ -473,9 +535,9 @@ class PublishActivity : AppCompatActivity() {
         val details = buildString {
             appendLine(title)
             appendLine("--------------------")
-            appendLine("${throwable::class.java.name}:${throwable.message}")
+            appendLine("${throwable::class.java.name}: ${throwable.message}")
             throwable.cause?.let { c ->
-                appendLine("Caused by: ${c::class.java.name}:${c.message}")
+                appendLine("Caused by: ${c::class.java.name}: ${c.message}")
             }
             appendLine()
             appendLine(throwable.stackTraceToString().take(2500))
