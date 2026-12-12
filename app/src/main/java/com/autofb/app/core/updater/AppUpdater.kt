@@ -27,7 +27,7 @@ import java.net.URL
 object AppUpdater {
 
     /**
-     * فحص التحديثات من داخل الواجهة الرئيسية أو الإعدادات (تلقائي أو يدوي)
+     * فحص التحديثات من داخل الواجهة الرئيسية أو التفعيل أو الإعدادات
      */
     fun checkForUpdate(activity: Activity, manual: Boolean = false) {
         if (manual) {
