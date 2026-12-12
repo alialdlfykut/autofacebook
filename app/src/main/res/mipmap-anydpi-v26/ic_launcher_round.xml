@@ -4,9 +4,9 @@
     <foreground>
         <inset
             android:drawable="@drawable/ic_app_logo"
-            android:insetLeft="20%"
-            android:insetTop="20%"
-            android:insetRight="20%"
-            android:insetBottom="20%" />
+            android:insetLeft="18%"
+            android:insetTop="18%"
+            android:insetRight="18%"
+            android:insetBottom="18%" />
     </foreground>
 </adaptive-icon>
