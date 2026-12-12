@@ -4,18 +4,17 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.autofb.app.R
 import com.autofb.app.core.api.ApiClient
 import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.core.storage.SessionManager
+import com.autofb.app.core.updater.AppUpdater
 import com.autofb.app.ui.activation.ActivationActivity
 import com.autofb.app.ui.dashboard.DashboardActivity
 import kotlinx.coroutines.launch
@@ -39,6 +38,7 @@ class SplashActivity : AppCompatActivity() {
             session.clearInMemoryVerification()
 
             val tvStatus = findViewById<TextView?>(R.id.tvSplashStatus)
+            tvStatus?.text = "جاري الاتصال بالسيرفر وفحص التحديثات..."
 
             lifecycleScope.launch {
                 try {
@@ -52,10 +52,10 @@ class SplashActivity : AppCompatActivity() {
                             session.saveDynamicPlansJson(plansArr.toString())
                         }
 
-                        val minVer = cfg.optString("min_version", "1.0.0")
-                        val dlUrl = cfg.optString("download_url", "")
-                        if (minVer != "1.0.0" && dlUrl.isNotEmpty()) {
-                            showForceUpdateDialog(dlUrl)
+                        // فحص التحديث التلقائي فور فتح التطبيق وقبل طلب الكود
+                        val blockedByUpdate = AppUpdater.handleSplashConfig(this@SplashActivity, cfg)
+                        if (blockedByUpdate) {
+                            tvStatus?.text = "جاري تحديث التطبيق..."
                             return@launch
                         }
                     }
@@ -102,18 +102,6 @@ class SplashActivity : AppCompatActivity() {
         } catch (t: Throwable) {
             showCrashDetails("خطأ أثناء فتح شاشة التفعيل", t)
         }
-    }
-
-    private fun showForceUpdateDialog(url: String) {
-        AlertDialog.Builder(this)
-            .setTitle("تحديث إجباري متوفر")
-            .setMessage("يرجى تحديث تطبيق اوتو فيسبوك للاستمرار في العمل.")
-            .setCancelable(false)
-            .setPositiveButton("تحميل التحديث") { _, _ ->
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                finish()
-            }
-            .show()
     }
 
     private fun showCrashDetails(title: String, throwable: Throwable) {
