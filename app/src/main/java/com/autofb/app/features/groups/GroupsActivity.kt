@@ -45,7 +45,7 @@ class GroupsActivity : AppCompatActivity() {
             tvGroupsCount = findViewById(R.id.tvGroupsCount)
 
             findViewById<MaterialButton>(R.id.btnScrapeFromAcc).setOnClickListener {
-                startActivity(Intent(this, GroupScraperActivity::class.java))
+                openAccountPickerForScraping()
             }
 
             findViewById<MaterialButton>(R.id.btnAddLinksManual).setOnClickListener {
@@ -71,6 +71,47 @@ class GroupsActivity : AppCompatActivity() {
         } catch (t: Throwable) {
             showCrashDetails("خطأ أثناء تحديث قائمة المجموعات", t)
         }
+    }
+
+    private fun openAccountPickerForScraping() {
+        val accounts = db.getAllAccounts()
+        if (accounts.isEmpty()) {
+            Toast.makeText(
+                this,
+                "⚠️ لا توجد حسابات مضافة. أضف حسابك من قسم الحسابات أولاً.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        if (accounts.size == 1) {
+            val acc = accounts.first()
+            startActivity(
+                Intent(this, GroupScraperActivity::class.java).apply {
+                    putExtra("account_id", acc.id)
+                }
+            )
+            return
+        }
+
+        val labels = accounts.map { acc ->
+            val notePart = if (acc.note.isNotBlank()) " (${acc.note})" else ""
+            val statusPart = if (acc.status == "needs_update") " [يحتاج تحديث]" else ""
+            "👤 ${acc.name}$notePart$statusPart"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("اختر الحساب لسحب كروباته")
+            .setItems(labels) { _, which ->
+                val chosen = accounts[which]
+                startActivity(
+                    Intent(this, GroupScraperActivity::class.java).apply {
+                        putExtra("account_id", chosen.id)
+                    }
+                )
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
     }
 
     private fun renderGroups() {
@@ -207,7 +248,12 @@ class GroupsActivity : AppCompatActivity() {
                 for (line in lines) {
                     val gid = extractGroupId(line)
                     if (gid.isNotEmpty()) {
-                        val cleanUrl = if (line.startsWith("http")) line else "https://m.facebook.com/groups/$gid/"
+                        val cleanUrl = if (line.startsWith("http")) {
+                            line.replace("mbasic.facebook.com", "www.facebook.com")
+                                .replace("m.facebook.com", "www.facebook.com")
+                        } else {
+                            "https://www.facebook.com/groups/$gid/"
+                        }
                         db.insertOrUpdateGroup(gid, "كروب ($gid)", cleanUrl)
                         added++
                     }
