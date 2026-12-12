@@ -15,6 +15,7 @@ import com.autofb.app.R
 import com.autofb.app.core.api.ApiClient
 import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.core.storage.SessionManager
+import com.autofb.app.core.updater.AppUpdater
 import com.autofb.app.ui.dashboard.DashboardActivity
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.textfield.TextInputEditText
@@ -43,7 +44,7 @@ class ActivationActivity : AppCompatActivity() {
             }
         }
 
-        // إضافة زر عرض الباقات والأسعار الديناميكية من السيرفر أسفل زر التواصل
+        // إضافة زر عرض الباقات وزر فحص التحديثات أسفل زر التواصل
         (btnContact.parent as? LinearLayout)?.let { parent ->
             val btnPlans = MaterialButton(
                 this,
@@ -62,10 +63,28 @@ class ActivationActivity : AppCompatActivity() {
                 }
             }
             parent.addView(btnPlans)
+
+            val btnCheckUpdate = MaterialButton(
+                this,
+                null,
+                com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = "🔄 فحص التحديثات المتوفرة"
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                cornerRadius = 28
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = 12 }
+                setOnClickListener {
+                    AppUpdater.checkForUpdate(this@ActivationActivity, manual = true)
+                }
+            }
+            parent.addView(btnCheckUpdate)
         }
 
         btnActivate.setOnClickListener {
-            val code = etCode.text?.toString()?.trim().orEmpty()
+            val code = etCode.text?.toString()?.trim()?.uppercase().orEmpty()
             if (code.isEmpty()) {
                 tvError.text = "يرجى إدخال رمز الاشتراك أولاً."
                 tvError.visibility = View.VISIBLE
@@ -90,7 +109,7 @@ class ActivationActivity : AppCompatActivity() {
                     startActivity(Intent(this@ActivationActivity, DashboardActivity::class.java))
                     finish()
                 } else {
-                    tvError.text = res.optString("error", "فشل التفعيل.")
+                    tvError.text = res.optString("error", "فشل التفعيل، تحقق من الاتصال وحاول مجدداً.")
                     tvError.visibility = View.VISIBLE
                     btnActivate.isEnabled = true
                     btnActivate.text = "تفعيل الاشتراك الآن"
