@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -116,6 +117,15 @@ class CampaignsActivity : AppCompatActivity() {
         return extra.optJSONArray("remaining_tasks")?.length() ?: 0
     }
 
+    private fun openCampaignDetails(camp: CampaignItem) {
+        startActivity(
+            Intent(this@CampaignsActivity, CampaignDetailsActivity::class.java).apply {
+                putExtra("campaign_id", camp.id)
+                putExtra("campaign_title", camp.title)
+            }
+        )
+    }
+
     private fun buildCampaignCard(camp: CampaignItem): MaterialCardView {
         val card = MaterialCardView(this).apply {
             radius = 30f
@@ -127,6 +137,7 @@ class CampaignsActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = 18 }
+            setOnClickListener { openCampaignDetails(camp) }
         }
 
         val col = LinearLayout(this).apply {
@@ -150,6 +161,7 @@ class CampaignsActivity : AppCompatActivity() {
             textSize = 16f
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
             setTypeface(null, android.graphics.Typeface.BOLD)
+            setOnClickListener { openCampaignDetails(camp) }
         }
 
         val tvStats = TextView(this).apply {
@@ -157,6 +169,7 @@ class CampaignsActivity : AppCompatActivity() {
             textSize = 13f
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             setPadding(0, 8, 0, 14)
+            setOnClickListener { openCampaignDetails(camp) }
         }
 
         // صف التحكم 1: (إيقاف مؤقت / تشغيل) + (إيقاف نهائي)
@@ -195,7 +208,6 @@ class CampaignsActivity : AppCompatActivity() {
                 }
                 setOnClickListener {
                     if (camp.status != "paused" || remainingCount == 0) {
-                        // إعادة ضبط الطابور للبدء من جديد
                         db.setRowExtraField("campaigns", camp.id, "remaining_tasks", JSONArray())
                     }
                     db.updateCampaignProgress(camp.id, "running", camp.successCount, camp.failCount)
@@ -289,14 +301,7 @@ class CampaignsActivity : AppCompatActivity() {
             text = "📋 إدارة الكروبات المتبقية والتقرير ($remainingCount متبقي)"
             setBackgroundColor(ContextCompat.getColor(context, R.color.brand_primary))
             setTextColor(ContextCompat.getColor(context, R.color.white))
-            setOnClickListener {
-                startActivity(
-                    Intent(this@CampaignsActivity, CampaignDetailsActivity::class.java).apply {
-                        putExtra("campaign_id", camp.id)
-                        putExtra("campaign_title", camp.title)
-                    }
-                )
-            }
+            setOnClickListener { openCampaignDetails(camp) }
         }
 
         col.addView(tvTitle)
@@ -309,6 +314,20 @@ class CampaignsActivity : AppCompatActivity() {
     }
 
     private fun showEditCampaignDialog(camp: CampaignItem) {
+        val extra = db.getRowExtraObject("campaigns", camp.id)
+        val variantsArr = extra.optJSONArray("variants")
+        val postsList = mutableListOf<String>()
+        if (variantsArr != null && variantsArr.length() > 0) {
+            for (i in 0 until variantsArr.length()) {
+                postsList.add(variantsArr.optString(i, ""))
+            }
+        }
+        if (postsList.isEmpty()) {
+            postsList.add(camp.postText)
+        }
+
+        var selectedTabIndex = 0
+
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 24, 40, 12)
@@ -318,47 +337,120 @@ class CampaignsActivity : AppCompatActivity() {
             hint = "عنوان الحملة"
             setText(camp.title)
         }
-        val etPost = EditText(this).apply {
-            hint = "نص المنشور"
-            minLines = 4
-            gravity = Gravity.TOP
-            setText(camp.postText)
-        }
         val etMins = EditText(this).apply {
             hint = "الفاصل الزمني بين المنشورات (بالدقائق)"
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             setText(((camp.intervalSeconds / 60).coerceAtLeast(1)).toString())
         }
 
+        val tabsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, 12, 0, 8)
+        }
+        val tabsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        tabsScroll.addView(tabsRow)
+
+        val tvPostLabel = TextView(this).apply {
+            textSize = 13.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.primary))
+            setPadding(0, 6, 0, 4)
+        }
+
+        val etPost = EditText(this).apply {
+            hint = "نص المنشور"
+            minLines = 4
+            gravity = Gravity.TOP
+            setText(postsList[0])
+        }
+
+        fun rebuildTabs() {
+            tabsRow.removeAllViews()
+            tvPostLabel.text = "تعديل محتوى: منشور ${selectedTabIndex + 1} من ${postsList.size}"
+            for (idx in postsList.indices) {
+                val isSelected = idx == selectedTabIndex
+                val tabBtn = MaterialButton(
+                    this,
+                    null,
+                    if (isSelected) com.google.android.material.R.attr.materialButtonStyle
+                    else com.google.android.material.R.attr.materialButtonOutlinedStyle
+                ).apply {
+                    text = "منشور ${idx + 1}"
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = 8 }
+                    setOnClickListener {
+                        postsList[selectedTabIndex] = etPost.text.toString()
+                        selectedTabIndex = idx
+                        etPost.setText(postsList[selectedTabIndex])
+                        rebuildTabs()
+                    }
+                }
+                tabsRow.addView(tabBtn)
+            }
+
+            val btnAddTab = MaterialButton(
+                this,
+                null,
+                com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = "+ منشور"
+                setOnClickListener {
+                    postsList[selectedTabIndex] = etPost.text.toString()
+                    postsList.add("")
+                    selectedTabIndex = postsList.lastIndex
+                    etPost.setText("")
+                    rebuildTabs()
+                }
+            }
+            tabsRow.addView(btnAddTab)
+        }
+
+        rebuildTabs()
+
         box.addView(TextView(this).apply { text = "عنوان الحملة:" })
         box.addView(etTitle)
         box.addView(TextView(this).apply {
-            text = "نص المنشور:"
-            setPadding(0, 14, 0, 0)
-        })
-        box.addView(etPost)
-        box.addView(TextView(this).apply {
             text = "الفاصل الزمني (بالدقائق):"
-            setPadding(0, 14, 0, 0)
+            setPadding(0, 12, 0, 0)
         })
         box.addView(etMins)
+        box.addView(TextView(this).apply {
+            text = "تبويبات المنشورات (${postsList.size}):"
+            setPadding(0, 14, 0, 0)
+        })
+        box.addView(tabsScroll)
+        box.addView(tvPostLabel)
+        box.addView(etPost)
+
+        val outerScroll = ScrollView(this).apply { addView(box) }
 
         AlertDialog.Builder(this)
-            .setTitle("✏️ تعديل الحملة")
-            .setView(box)
+            .setTitle("✏️ تعديل الحملة والمنشورات")
+            .setView(outerScroll)
             .setPositiveButton("💾 حفظ التعديلات") { _, _ ->
+                postsList[selectedTabIndex] = etPost.text.toString()
+                val cleanedPosts = postsList.map { it.trim() }.filter { it.isNotEmpty() }
+                val finalPosts = cleanedPosts.ifEmpty { listOf(camp.postText) }
+
                 val newTitle = etTitle.text.toString().trim().ifEmpty { camp.title }
-                val newPost = etPost.text.toString().trim()
                 val newMins = etMins.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 1
                 val newSec = (newMins * 60).coerceAtLeast(15)
 
+                val updatedVariants = JSONArray()
+                finalPosts.forEach { updatedVariants.put(it) }
+                db.setRowExtraField("campaigns", camp.id, "variants", updatedVariants)
+
                 val cv = ContentValues().apply {
                     put("title", newTitle)
-                    put("post_text", newPost)
+                    put("post_text", finalPosts.first())
                     put("interval_seconds", newSec)
                 }
                 db.writableDatabase.update("campaigns", cv, "id = ?", arrayOf(camp.id.toString()))
-                Toast.makeText(this, "✅ تم تحديث بيانات الحملة", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "✅ تم تحديث الحملة وجميع المنشورات (${finalPosts.size})", Toast.LENGTH_SHORT).show()
                 renderCampaigns()
             }
             .setNegativeButton("إلغاء", null)
@@ -367,7 +459,7 @@ class CampaignsActivity : AppCompatActivity() {
 
     private fun deleteCampaignFromDb(campaignId: Long) {
         val wdb = db.writableDatabase
-        wdb.delete("publish_logs", "campaign_id = ?", arrayOf(campaignId.toString()))
+        wdb.delete("campaign_logs", "campaign_id = ?", arrayOf(campaignId.toString()))
         wdb.delete("campaigns", "id = ?", arrayOf(campaignId.toString()))
     }
 
