@@ -52,7 +52,7 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     companion object {
         private const val DB_NAME = "autofb_local.db"
-        private const val DB_VERSION = 5
+        private const val DB_VERSION = 6
 
         @Volatile
         private var instance: LocalDbHelper? = null
@@ -131,15 +131,14 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         onCreate(db)
-        migrateLegacyAccountsIfNeeded(db)
-        migrateLegacyGroupsIfNeeded(db)
+        migrateAllLegacyTables(db)
     }
 
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
         if (!db.isReadOnly) {
-            migrateLegacyAccountsIfNeeded(db)
-            migrateLegacyGroupsIfNeeded(db)
+            onCreate(db)
+            migrateAllLegacyTables(db)
         }
     }
 
@@ -156,65 +155,87 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         return cols
     }
 
-    private fun migrateLegacyAccountsIfNeeded(db: SQLiteDatabase) {
-        val cols = getColumnNames(db, "accounts")
-        if (cols.isEmpty()) return
-
-        if ("fb_user_id" !in cols) {
+    private fun addColumnIfMissing(db: SQLiteDatabase, table: String, cols: Set<String>, colName: String, colDef: String) {
+        if (colName.lowercase() !in cols) {
             try {
-                db.execSQL("ALTER TABLE accounts ADD COLUMN fb_user_id TEXT DEFAULT ''")
-                if ("fb_uid" in cols) {
-                    db.execSQL("UPDATE accounts SET fb_user_id = fb_uid WHERE fb_user_id = '' OR fb_user_id IS NULL")
-                }
+                db.execSQL("ALTER TABLE $table ADD COLUMN $colName $colDef")
             } catch (_: Exception) { }
-        }
-        if ("name" !in cols) {
-            try {
-                db.execSQL("ALTER TABLE accounts ADD COLUMN name TEXT DEFAULT ''")
-                if ("fb_name" in cols) {
-                    db.execSQL("UPDATE accounts SET name = fb_name WHERE name = '' OR name IS NULL")
-                }
-            } catch (_: Exception) { }
-        }
-        if ("note" !in cols) {
-            try { db.execSQL("ALTER TABLE accounts ADD COLUMN note TEXT DEFAULT ''") } catch (_: Exception) { }
-        }
-        if ("status" !in cols) {
-            try { db.execSQL("ALTER TABLE accounts ADD COLUMN status TEXT DEFAULT 'ready'") } catch (_: Exception) { }
-        }
-        if ("error_reason" !in cols) {
-            try { db.execSQL("ALTER TABLE accounts ADD COLUMN error_reason TEXT DEFAULT ''") } catch (_: Exception) { }
-        }
-        if ("publish_personal" !in cols) {
-            try { db.execSQL("ALTER TABLE accounts ADD COLUMN publish_personal INTEGER DEFAULT 1") } catch (_: Exception) { }
         }
     }
 
-    private fun migrateLegacyGroupsIfNeeded(db: SQLiteDatabase) {
-        val cols = getColumnNames(db, "groups")
-        if (cols.isEmpty()) return
+    private fun migrateAllLegacyTables(db: SQLiteDatabase) {
+        // 1. ترقية جدول الحسابات
+        val accCols = getColumnNames(db, "accounts")
+        if (accCols.isNotEmpty()) {
+            addColumnIfMissing(db, "accounts", accCols, "fb_user_id", "TEXT DEFAULT ''")
+            if ("fb_user_id" !in accCols && "fb_uid" in accCols) {
+                runCatching { db.execSQL("UPDATE accounts SET fb_user_id = fb_uid WHERE fb_user_id = '' OR fb_user_id IS NULL") }
+            }
+            addColumnIfMissing(db, "accounts", accCols, "name", "TEXT DEFAULT ''")
+            if ("name" !in accCols && "fb_name" in accCols) {
+                runCatching { db.execSQL("UPDATE accounts SET name = fb_name WHERE name = '' OR name IS NULL") }
+            }
+            addColumnIfMissing(db, "accounts", accCols, "note", "TEXT DEFAULT ''")
+            addColumnIfMissing(db, "accounts", accCols, "cookies", "TEXT DEFAULT ''")
+            addColumnIfMissing(db, "accounts", accCols, "status", "TEXT DEFAULT 'ready'")
+            addColumnIfMissing(db, "accounts", accCols, "error_reason", "TEXT DEFAULT ''")
+            addColumnIfMissing(db, "accounts", accCols, "publish_personal", "INTEGER DEFAULT 1")
+        }
 
-        if ("group_id" !in cols) {
-            try { db.execSQL("ALTER TABLE groups ADD COLUMN group_id TEXT DEFAULT ''") } catch (_: Exception) { }
+        // 2. ترقية جدول صفحات الحسابات
+        val pageCols = getColumnNames(db, "account_pages")
+        if (pageCols.isNotEmpty()) {
+            addColumnIfMissing(db, "account_pages", pageCols, "account_id", "INTEGER DEFAULT 0")
+            addColumnIfMissing(db, "account_pages", pageCols, "page_id", "TEXT DEFAULT ''")
+            addColumnIfMissing(db, "account_pages", pageCols, "page_name", "TEXT DEFAULT ''")
+            addColumnIfMissing(db, "account_pages", pageCols, "is_enabled", "INTEGER DEFAULT 0")
         }
-        if ("name" !in cols) {
-            try {
-                db.execSQL("ALTER TABLE groups ADD COLUMN name TEXT DEFAULT ''")
-                if ("group_name" in cols) {
-                    db.execSQL("UPDATE groups SET name = group_name WHERE name = '' OR name IS NULL")
-                }
-            } catch (_: Exception) { }
+
+        // 3. ترقية جدول الكروبات
+        val grpCols = getColumnNames(db, "groups")
+        if (grpCols.isNotEmpty()) {
+            addColumnIfMissing(db, "groups", grpCols, "group_id", "TEXT DEFAULT ''")
+            addColumnIfMissing(db, "groups", grpCols, "name", "TEXT DEFAULT ''")
+            if ("name" !in grpCols && "group_name" in grpCols) {
+                runCatching { db.execSQL("UPDATE groups SET name = group_name WHERE name = '' OR name IS NULL") }
+            }
+            addColumnIfMissing(db, "groups", grpCols, "url", "TEXT DEFAULT ''")
+            addColumnIfMissing(db, "groups", grpCols, "category", "TEXT DEFAULT 'عام'")
+            addColumnIfMissing(db, "groups", grpCols, "is_selected", "INTEGER DEFAULT 1")
+            if ("is_selected" !in grpCols && "is_enabled" in grpCols) {
+                runCatching { db.execSQL("UPDATE groups SET is_selected = is_enabled") }
+            }
         }
-        if ("category" !in cols) {
-            try { db.execSQL("ALTER TABLE groups ADD COLUMN category TEXT DEFAULT 'عام'") } catch (_: Exception) { }
+
+        // 4. ترقية جدول الحملات
+        val campCols = getColumnNames(db, "campaigns")
+        if (campCols.isNotEmpty()) {
+            addColumnIfMissing(db, "campaigns", campCols, "title", "TEXT DEFAULT 'حملة نشر'")
+            if ("title" !in campCols && "name" in campCols) {
+                runCatching { db.execSQL("UPDATE campaigns SET title = name WHERE title = '' OR title IS NULL") }
+            }
+            addColumnIfMissing(db, "campaigns", campCols, "post_text", "TEXT DEFAULT ''")
+            if ("post_text" !in campCols && "text" in campCols) {
+                runCatching { db.execSQL("UPDATE campaigns SET post_text = text WHERE post_text = '' OR post_text IS NULL") }
+            }
+            addColumnIfMissing(db, "campaigns", campCols, "media_paths", "TEXT DEFAULT '[]'")
+            addColumnIfMissing(db, "campaigns", campCols, "interval_seconds", "INTEGER DEFAULT 30")
+            addColumnIfMissing(db, "campaigns", campCols, "status", "TEXT DEFAULT 'idle'")
+            addColumnIfMissing(db, "campaigns", campCols, "success_count", "INTEGER DEFAULT 0")
+            addColumnIfMissing(db, "campaigns", campCols, "fail_count", "INTEGER DEFAULT 0")
+            addColumnIfMissing(db, "campaigns", campCols, "created_at", "TEXT DEFAULT ''")
         }
-        if ("is_selected" !in cols) {
-            try {
-                db.execSQL("ALTER TABLE groups ADD COLUMN is_selected INTEGER DEFAULT 1")
-                if ("is_enabled" in cols) {
-                    db.execSQL("UPDATE groups SET is_selected = is_enabled")
-                }
-            } catch (_: Exception) { }
+
+        // 5. ترقية جدول سجلات النشر
+        val logCols = getColumnNames(db, "publish_logs")
+        if (logCols.isNotEmpty()) {
+            addColumnIfMissing(db, "publish_logs", logCols, "campaign_id", "INTEGER DEFAULT 0")
+            addColumnIfMissing(db, "publish_logs", logCols, "account_name", "TEXT DEFAULT ''")
+            addColumnIfMissing(db, "publish_logs", logCols, "identity_name", "TEXT DEFAULT ''")
+            addColumnIfMissing(db, "publish_logs", logCols, "group_name", "TEXT DEFAULT ''")
+            addColumnIfMissing(db, "publish_logs", logCols, "status", "TEXT DEFAULT ''")
+            addColumnIfMissing(db, "publish_logs", logCols, "message", "TEXT DEFAULT ''")
+            addColumnIfMissing(db, "publish_logs", logCols, "created_at", "TEXT DEFAULT ''")
         }
     }
 
@@ -318,8 +339,8 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                     FbPageItem(
                         id = cur.getLong(0),
                         accountId = cur.getLong(1),
-                        pageId = cur.getString(2),
-                        pageName = cur.getString(3),
+                        pageId = cur.getString(2) ?: "",
+                        pageName = cur.getString(3) ?: "",
                         isEnabled = cur.getInt(4) == 1
                     )
                 )
@@ -542,12 +563,12 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             while (cur.moveToNext()) {
                 list.add(
                     JSONObject().apply {
-                        put("account_name", cur.getString(0))
-                        put("identity_name", cur.getString(1))
-                        put("group_name", cur.getString(2))
-                        put("status", cur.getString(3))
-                        put("message", cur.getString(4))
-                        put("created_at", cur.getString(5))
+                        put("account_name", cur.getString(0) ?: "")
+                        put("identity_name", cur.getString(1) ?: "")
+                        put("group_name", cur.getString(2) ?: "")
+                        put("status", cur.getString(3) ?: "")
+                        put("message", cur.getString(4) ?: "")
+                        put("created_at", cur.getString(5) ?: "")
                     }
                 )
             }
