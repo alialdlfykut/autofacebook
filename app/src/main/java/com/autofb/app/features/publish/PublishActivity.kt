@@ -8,11 +8,15 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -33,6 +37,7 @@ import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.core.storage.SessionManager
 import com.autofb.app.features.campaigns.CampaignsActivity
 import com.autofb.app.ui.splash.SplashActivity
+import com.google.android.material.button.MaterialButton
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -44,11 +49,21 @@ class PublishActivity : AppCompatActivity() {
 
     private lateinit var etTitle: EditText
     private lateinit var etPostText: EditText
+    private var etLinkUrl: EditText? = null
     private lateinit var etInterval: EditText
-    private lateinit var tvMediaCount: TextView
-    private lateinit var tvGroupsCount: TextView
+    private lateinit var tvPublishSummary: TextView
+    private var llMediaList: LinearLayout? = null
     private lateinit var accountsCardsContainer: LinearLayout
     private var btnLaunchRef: Button? = null
+
+    private var cbAddGroupName: CheckBox? = null
+    private var cbAntiSpam: CheckBox? = null
+    private var btnTabPost1: MaterialButton? = null
+    private var btnTabPost2: MaterialButton? = null
+    private var btnTabPost3: MaterialButton? = null
+
+    private val postVariants = arrayOf("", "", "")
+    private var activeVariantIndex = 0
 
     private val selectedMediaUris = mutableListOf<String>()
     private val expandedAccountIds = mutableSetOf<Long>()
@@ -56,7 +71,6 @@ class PublishActivity : AppCompatActivity() {
     private val pickMediaLauncher =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
             if (uris.isNotEmpty()) {
-                selectedMediaUris.clear()
                 for (u in uris) {
                     try {
                         contentResolver.takePersistableUriPermission(
@@ -64,9 +78,13 @@ class PublishActivity : AppCompatActivity() {
                             Intent.FLAG_GRANT_READ_URI_PERMISSION
                         )
                     } catch (_: Exception) { }
-                    selectedMediaUris.add(u.toString())
+                    val str = u.toString()
+                    if (!selectedMediaUris.contains(str)) {
+                        selectedMediaUris.add(str)
+                    }
                 }
-                tvMediaCount.text = "📎 الوسائط المحددة: ${selectedMediaUris.size} ملف"
+                renderSelectedMediaList()
+                updatePublishSummary()
             }
         }
 
@@ -86,6 +104,8 @@ class PublishActivity : AppCompatActivity() {
             session = SessionManager(this)
 
             bindViews()
+            renderSelectedMediaList()
+            updatePublishSummary()
             renderCollapsibleAccountCards()
         } catch (t: Throwable) {
             showCrashDetails("خطأ أثناء فتح قسم النشر (PublishActivity)", t)
@@ -102,8 +122,7 @@ class PublishActivity : AppCompatActivity() {
             }
             if (!::db.isInitialized) db = LocalDbHelper.getInstance(this)
             if (!::session.isInitialized) session = SessionManager(this)
-            val groupsCnt = db.getSelectedGroups().size
-            tvGroupsCount.text = "🎯 الكروبات المستهدفة المحددة: $groupsCnt كروب"
+            updatePublishSummary()
             renderCollapsibleAccountCards()
         } catch (t: Throwable) {
             showCrashDetails("خطأ أثناء تحديث بيانات قسم النشر", t)
@@ -115,11 +134,23 @@ class PublishActivity : AppCompatActivity() {
             ?: EditText(this).apply { hint = "عنوان الحملة (اختياري)" }
         etPostText = findViewById<EditText?>(R.id.etPostText)
             ?: EditText(this).apply { hint = "اكتب نص المنشور هنا..." }
+        etLinkUrl = findViewById(R.id.etLinkUrl)
         etInterval = findViewById<EditText?>(R.id.etIntervalMin)
             ?: EditText(this).apply { setText("2") }
-        tvMediaCount = findViewById<TextView?>(R.id.tvPublishSummary)
-            ?: TextView(this).apply { text = "📎 الوسائط المحددة: 0 ملف" }
-        tvGroupsCount = TextView(this).apply { text = "🎯 الكروبات المستهدفة: 0" }
+        tvPublishSummary = findViewById<TextView?>(R.id.tvPublishSummary)
+            ?: TextView(this)
+        llMediaList = findViewById(R.id.llMediaList)
+        cbAddGroupName = findViewById(R.id.cbAddGroupName)
+        cbAntiSpam = findViewById(R.id.cbAntiSpam)
+
+        btnTabPost1 = findViewById(R.id.btnTabPost1)
+        btnTabPost2 = findViewById(R.id.btnTabPost2)
+        btnTabPost3 = findViewById(R.id.btnTabPost3)
+
+        btnTabPost1?.setOnClickListener { switchPostVariant(0) }
+        btnTabPost2?.setOnClickListener { switchPostVariant(1) }
+        btnTabPost3?.setOnClickListener { switchPostVariant(2) }
+        updateTabButtonsStyle()
 
         val existingContainer = findViewById<LinearLayout?>(R.id.llAccountsSelection)
         if (existingContainer != null) {
@@ -146,6 +177,113 @@ class PublishActivity : AppCompatActivity() {
                 startSequentialCampaign()
             }
         }
+    }
+
+    private fun switchPostVariant(newIndex: Int) {
+        postVariants[activeVariantIndex] = etPostText.text.toString()
+        activeVariantIndex = newIndex
+        etPostText.setText(postVariants[activeVariantIndex])
+        etPostText.setSelection(etPostText.text.length)
+        updateTabButtonsStyle()
+    }
+
+    private fun updateTabButtonsStyle() {
+        val tabs = listOf(btnTabPost1, btnTabPost2, btnTabPost3)
+        for ((idx, btn) in tabs.withIndex()) {
+            if (btn == null) continue
+            if (idx == activeVariantIndex) {
+                btn.setBackgroundColor(Color.parseColor("#1877F2"))
+                btn.setTextColor(Color.WHITE)
+            } else {
+                btn.setBackgroundColor(Color.parseColor("#E2E8F0"))
+                btn.setTextColor(Color.parseColor("#1E293B"))
+            }
+        }
+    }
+
+    private fun resolveDisplayName(uriStr: String): String {
+        return runCatching {
+            val uri = Uri.parse(uriStr)
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val name = c.getString(0)
+                    if (!name.isNullOrBlank()) return@runCatching name
+                }
+            }
+            uri.lastPathSegment?.substringAfterLast('/') ?: "ملف وسائط"
+        }.getOrDefault("ملف وسائط")
+    }
+
+    private fun renderSelectedMediaList() {
+        val container = llMediaList ?: return
+        container.removeAllViews()
+
+        if (selectedMediaUris.isEmpty()) {
+            container.visibility = View.GONE
+            return
+        }
+
+        container.visibility = View.VISIBLE
+
+        for ((index, uriStr) in selectedMediaUris.withIndex()) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundColor(Color.parseColor("#F1F5F9"))
+                setPadding(16, 12, 16, 12)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = 10
+                }
+            }
+
+            val thumb = ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(88, 88).apply {
+                    marginEnd = 16
+                }
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setBackgroundColor(Color.parseColor("#CBD5E1"))
+                runCatching {
+                    setImageURI(Uri.parse(uriStr))
+                }
+            }
+
+            val fileName = resolveDisplayName(uriStr)
+            val tvName = TextView(this).apply {
+                text = "${index + 1}. $fileName"
+                textSize = 13f
+                setTextColor(Color.parseColor("#0F172A"))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            val btnRemove = Button(this).apply {
+                text = "✕ حذف"
+                textSize = 12f
+                setBackgroundColor(Color.parseColor("#DC2626"))
+                setTextColor(Color.WHITE)
+                setPadding(18, 6, 18, 6)
+                setOnClickListener {
+                    selectedMediaUris.removeAt(index)
+                    renderSelectedMediaList()
+                    updatePublishSummary()
+                }
+            }
+
+            row.addView(thumb)
+            row.addView(tvName)
+            row.addView(btnRemove)
+            container.addView(row)
+        }
+    }
+
+    private fun updatePublishSummary() {
+        val groupsCnt = if (::db.isInitialized) db.getSelectedGroups().size else 0
+        val mediaCnt = selectedMediaUris.size
+        tvPublishSummary.text = "🎯 الكروبات المحددة: $groupsCnt | 📎 الوسائط: $mediaCnt ملف"
     }
 
     private fun createCleanPillSwitch(initialChecked: Boolean, onToggle: (Boolean) -> Unit): SwitchCompat {
@@ -416,8 +554,18 @@ class PublishActivity : AppCompatActivity() {
     }
 
     private fun startSequentialCampaign() {
-        val postText = etPostText.text.toString().trim()
-        if (postText.isEmpty() && selectedMediaUris.isEmpty()) {
+        postVariants[activeVariantIndex] = etPostText.text.toString()
+        val mainText = postVariants.firstOrNull { it.trim().isNotEmpty() }?.trim() ?: ""
+        val linkText = etLinkUrl?.text?.toString()?.trim().orEmpty()
+        val finalPostText = buildString {
+            if (mainText.isNotEmpty()) append(mainText)
+            if (linkText.isNotEmpty()) {
+                if (isNotEmpty()) append("\n\n")
+                append(linkText)
+            }
+        }
+
+        if (finalPostText.isEmpty() && selectedMediaUris.isEmpty()) {
             Toast.makeText(this, "اكتب نص المنشور أو اختر صورة/فيديو أولاً", Toast.LENGTH_SHORT).show()
             return
         }
@@ -485,11 +633,16 @@ class PublishActivity : AppCompatActivity() {
                 val initialTasks = buildInitialTasksJson(readyAccounts, groups, allowPages)
                 val extraObj = JSONObject().apply {
                     put("remaining_tasks", initialTasks)
+                    put("add_group_name", cbAddGroupName?.isChecked ?: false)
+                    put("anti_spam", cbAntiSpam?.isChecked ?: true)
+                    val variantsJson = JSONArray()
+                    postVariants.filter { it.trim().isNotEmpty() }.forEach { variantsJson.put(it.trim()) }
+                    put("variants", variantsJson)
                 }
 
                 val campaignId = db.insertCampaign(
                     title = title,
-                    postText = postText,
+                    postText = finalPostText,
                     mediaPaths = selectedMediaUris,
                     intervalSeconds = intervalSec,
                     extraJson = extraObj.toString()
@@ -503,7 +656,7 @@ class PublishActivity : AppCompatActivity() {
                 val svcIntent = Intent(this@PublishActivity, PublishForegroundService::class.java).apply {
                     action = PublishForegroundService.ACTION_START
                     putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, campaignId)
-                    putExtra(PublishForegroundService.EXTRA_POST_TEXT, postText)
+                    putExtra(PublishForegroundService.EXTRA_POST_TEXT, finalPostText)
                     putStringArrayListExtra(PublishForegroundService.EXTRA_MEDIA_URIS, ArrayList(selectedMediaUris))
                     putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, intervalSec)
                 }
@@ -516,11 +669,10 @@ class PublishActivity : AppCompatActivity() {
 
                 Toast.makeText(
                     this@PublishActivity,
-                    "🚀 تم إنشاء الحملة وبدأ النشر (${initialTasks.length()} مهمة بالطابور)",
+                    "🚀 تم حفظ الحملة وبدأ النشر (${initialTasks.length()} مهمة بالطابور)",
                     Toast.LENGTH_LONG
                 ).show()
 
-                // الانتقال مباشرة لشاشة الحملات والتقارير لمراقبة الحملة والتحكم بها
                 startActivity(Intent(this@PublishActivity, CampaignsActivity::class.java))
                 finish()
             } catch (t: Throwable) {
