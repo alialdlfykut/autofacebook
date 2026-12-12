@@ -14,15 +14,20 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.cardview.widget.CardView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import com.autofb.app.R
+import com.autofb.app.core.api.ApiClient
 import com.autofb.app.core.service.PublishForegroundService
 import com.autofb.app.core.storage.FbAccountItem
 import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.core.storage.SessionManager
+import com.autofb.app.ui.splash.SplashActivity
+import kotlinx.coroutines.launch
 
 class PublishActivity : AppCompatActivity() {
 
@@ -35,6 +40,7 @@ class PublishActivity : AppCompatActivity() {
     private lateinit var tvMediaCount: TextView
     private lateinit var tvGroupsCount: TextView
     private lateinit var accountsCardsContainer: LinearLayout
+    private var btnLaunchRef: Button? = null
 
     private val selectedMediaUris = mutableListOf<String>()
     private val expandedAccountIds = mutableSetOf<Long>()
@@ -58,6 +64,13 @@ class PublishActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        if (!SessionManager.isVerifiedInMemory) {
+            startActivity(Intent(this, SplashActivity::class.java))
+            finish()
+            return
+        }
+
         setContentView(R.layout.activity_publish)
 
         db = LocalDbHelper.getInstance(this)
@@ -69,19 +82,28 @@ class PublishActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!SessionManager.isVerifiedInMemory) {
+            startActivity(Intent(this, SplashActivity::class.java))
+            finish()
+            return
+        }
         val groupsCnt = db.getSelectedGroups().size
         tvGroupsCount.text = "🎯 الكروبات المستهدفة المحددة: $groupsCnt كروب"
         renderCollapsibleAccountCards()
     }
 
     private fun bindViews() {
-        etTitle = findViewByIdOrCreateEditText(R.id.etCampaignTitle, "عنوان الحملة (اختياري)")
-        etPostText = findViewByIdOrCreateEditText(R.id.etPostContent, "اكتب نص المنشور هنا...")
-        etInterval = findViewByIdOrCreateEditText(R.id.etIntervalSeconds, "30")
-        tvMediaCount = findViewByIdOrCreateTextView(R.id.tvSelectedMediaCount, "📎 الوسائط المحددة: 0 ملف")
-        tvGroupsCount = findViewByIdOrCreateTextView(R.id.tvSelectedGroupsCount, "🎯 الكروبات المستهدفة: 0")
+        etTitle = findViewById<EditText?>(R.id.etCampName)
+            ?: EditText(this).apply { hint = "عنوان الحملة (اختياري)" }
+        etPostText = findViewById<EditText?>(R.id.etPostText)
+            ?: EditText(this).apply { hint = "اكتب نص المنشور هنا..." }
+        etInterval = findViewById<EditText?>(R.id.etIntervalMin)
+            ?: EditText(this).apply { setText("30") }
+        tvMediaCount = findViewById<TextView?>(R.id.tvPublishSummary)
+            ?: TextView(this).apply { text = "📎 الوسائط المحددة: 0 ملف" }
+        tvGroupsCount = TextView(this).apply { text = "🎯 الكروبات المستهدفة: 0" }
 
-        val existingContainer = findViewById<LinearLayout?>(R.id.llAccountsToggleContainer)
+        val existingContainer = findViewById<LinearLayout?>(R.id.llAccountsSelection)
         if (existingContainer != null) {
             accountsCardsContainer = existingContainer
         } else {
@@ -96,23 +118,22 @@ class PublishActivity : AppCompatActivity() {
             pickMediaLauncher.launch(arrayOf("image/*", "video/*"))
         }
 
-        findViewById<Button?>(R.id.btnStartCampaign)?.setOnClickListener {
-            startSequentialCampaign()
+        btnLaunchRef = findViewById<Button?>(R.id.btnLaunchCampaign)?.apply {
+            setOnClickListener {
+                startSequentialCampaign()
+            }
         }
-    }
-
-    private fun findViewByIdOrCreateEditText(id: Int, fallbackHint: String): EditText {
-        return findViewById(id) ?: EditText(this).apply { hint = fallbackHint }
-    }
-
-    private fun findViewByIdOrCreateTextView(id: Int, fallbackText: String): TextView {
-        return findViewById(id) ?: TextView(this).apply { text = fallbackText }
     }
 
     private fun createCleanPillSwitch(initialChecked: Boolean, onToggle: (Boolean) -> Unit): SwitchCompat {
         return SwitchCompat(this).apply {
             text = ""
             showText = false
+            switchMinWidth = (54 * resources.displayMetrics.density).toInt()
+            thumbTextPadding = (12 * resources.displayMetrics.density).toInt()
+            background = null
+            trackTintList = null
+            thumbTintList = null
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             trackDrawable = ContextCompat.getDrawable(this@PublishActivity, R.drawable.bg_toggle_track)
             thumbDrawable = ContextCompat.getDrawable(this@PublishActivity, R.drawable.bg_toggle_thumb)
@@ -123,11 +144,15 @@ class PublishActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildAccountActiveSummary(acc: FbAccountItem): Pair<String, Int> {
+    private fun buildAccountActiveSummary(acc: FbAccountItem, isFrozenByPlan: Boolean): Pair<String, Int> {
+        if (isFrozenByPlan) {
+            return "🔒 مقفل حسب الباقة" to Color.parseColor("#DC2626")
+        }
         if (acc.status == "needs_update") {
             return "⚠️ متوقف — يحتاج تحديث" to Color.parseColor("#DC2626")
         }
-        val activePagesCount = acc.pages.count { it.isEnabled }
+        val allowPages = session.isPagePostingEnabled()
+        val activePagesCount = if (allowPages) acc.pages.count { it.isEnabled } else 0
         return when {
             acc.publishPersonal && activePagesCount > 0 ->
                 "الحساب + $activePagesCount صفحات" to Color.parseColor("#16A34A")
@@ -142,6 +167,8 @@ class PublishActivity : AppCompatActivity() {
 
     private fun renderCollapsibleAccountCards() {
         val accounts = db.getAllAccounts()
+        val maxAcc = session.getMaxAccounts()
+        val allowPages = session.isPagePostingEnabled()
         accountsCardsContainer.removeAllViews()
 
         if (accounts.isEmpty()) {
@@ -154,13 +181,19 @@ class PublishActivity : AppCompatActivity() {
             return
         }
 
-        for (acc in accounts) {
+        for ((index, acc) in accounts.withIndex()) {
+            val isFrozenByPlan = index >= maxAcc
+
             val card = CardView(this).apply {
                 radius = 20f
                 cardElevation = 3f
                 useCompatPadding = true
                 setCardBackgroundColor(
-                    if (acc.status == "needs_update") Color.parseColor("#FEF2F2") else Color.WHITE
+                    when {
+                        isFrozenByPlan -> Color.parseColor("#FFF1F2")
+                        acc.status == "needs_update" -> Color.parseColor("#FEF2F2")
+                        else -> Color.WHITE
+                    }
                 )
             }
 
@@ -169,7 +202,6 @@ class PublishActivity : AppCompatActivity() {
                 setPadding(24, 18, 24, 18)
             }
 
-            // رأس البطاقة القابلة للطي
             val isExpanded = expandedAccountIds.contains(acc.id)
             val headerRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -182,7 +214,7 @@ class PublishActivity : AppCompatActivity() {
             }
 
             val tvAccTitle = TextView(this).apply {
-                text = "👤 ${acc.name}"
+                text = if (isFrozenByPlan) "🔒 ${acc.name}" else "👤 ${acc.name}"
                 textSize = 15f
                 setTextColor(Color.parseColor("#0F172A"))
                 paint.isFakeBoldText = true
@@ -198,7 +230,7 @@ class PublishActivity : AppCompatActivity() {
                 titleCol.addView(tvAccNote)
             }
 
-            val (summaryText, summaryColor) = buildAccountActiveSummary(acc)
+            val (summaryText, summaryColor) = buildAccountActiveSummary(acc, isFrozenByPlan)
             val tvSummaryBadge = TextView(this).apply {
                 text = summaryText
                 textSize = 12f
@@ -219,7 +251,6 @@ class PublishActivity : AppCompatActivity() {
             headerRow.addView(tvArrow)
             wrapper.addView(headerRow)
 
-            // جسم البطاقة (مفاتيح الحساب والصفحات المرتبطة به)
             val bodyCol = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 visibility = if (isExpanded) View.VISIBLE else View.GONE
@@ -238,64 +269,82 @@ class PublishActivity : AppCompatActivity() {
                 }
             }
 
-            // صف الحساب الشخصي + مفتاح التبديل النظيف (يمين أخضر / يسار أحمر)
-            val personalRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(8, 12, 8, 12)
-                setBackgroundColor(Color.parseColor("#F8FAFC"))
-            }
-            val tvPersonalLabel = TextView(this).apply {
-                text = "👤 النشر بالحساب الشخصي"
-                textSize = 13.5f
-                setTextColor(Color.parseColor("#1E293B"))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val swPersonal = createCleanPillSwitch(acc.publishPersonal) { checked ->
-                db.setAccountPublishPersonal(acc.id, checked)
-                val refreshed = db.getAccountById(acc.id) ?: acc
-                val (newSum, newCol) = buildAccountActiveSummary(refreshed)
-                tvSummaryBadge.text = newSum
-                tvSummaryBadge.setTextColor(newCol)
-            }
-            swPersonal.isEnabled = acc.status != "needs_update"
-            personalRow.addView(tvPersonalLabel)
-            personalRow.addView(swPersonal)
-            bodyCol.addView(personalRow)
-
-            // صفوف الصفحات المرتبطة بالحساب + مفتاح لكل صفحة
-            if (acc.pages.isEmpty()) {
-                val tvNoPages = TextView(this).apply {
-                    text = "لا توجد صفحات مرتبطة بهذا الحساب"
-                    textSize = 12f
-                    setTextColor(Color.parseColor("#94A3B8"))
-                    setPadding(16, 10, 16, 6)
+            if (isFrozenByPlan) {
+                val tvFrozen = TextView(this).apply {
+                    text = "🔒 هذا الحساب مجمد لتجاوزه حد باقتك (${session.getPlanName()}: $maxAcc حسابات)."
+                    textSize = 12.5f
+                    setTextColor(Color.parseColor("#DC2626"))
+                    setPadding(8, 10, 8, 10)
                 }
-                bodyCol.addView(tvNoPages)
+                bodyCol.addView(tvFrozen)
             } else {
-                for (page in acc.pages) {
-                    val pageRow = LinearLayout(this).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(24, 10, 8, 10)
+                // صف الحساب الشخصي
+                val personalRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(8, 12, 8, 12)
+                    setBackgroundColor(Color.parseColor("#F8FAFC"))
+                }
+                val tvPersonalLabel = TextView(this).apply {
+                    text = "👤 النشر بالحساب الشخصي"
+                    textSize = 13.5f
+                    setTextColor(Color.parseColor("#1E293B"))
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val swPersonal = createCleanPillSwitch(acc.publishPersonal) { checked ->
+                    db.setAccountPublishPersonal(acc.id, checked)
+                    val refreshed = db.getAccountById(acc.id) ?: acc
+                    val (newSum, newCol) = buildAccountActiveSummary(refreshed, false)
+                    tvSummaryBadge.text = newSum
+                    tvSummaryBadge.setTextColor(newCol)
+                }
+                swPersonal.isEnabled = acc.status != "needs_update"
+                personalRow.addView(tvPersonalLabel)
+                personalRow.addView(swPersonal)
+                bodyCol.addView(personalRow)
+
+                // قسم الصفحات المرتبطة بالحساب
+                if (!allowPages) {
+                    val tvLockedPages = TextView(this).apply {
+                        text = "🔒 النشر بالصفحات مقفول في باقتك الحالية (${session.getPlanName()})"
+                        textSize = 12.5f
+                        setTextColor(Color.parseColor("#DC2626"))
+                        setPadding(16, 12, 16, 8)
                     }
-                    val tvPageLabel = TextView(this).apply {
-                        text = "🚩 ${page.pageName}"
-                        textSize = 13.5f
-                        setTextColor(Color.parseColor("#334155"))
-                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    bodyCol.addView(tvLockedPages)
+                } else if (acc.pages.isEmpty()) {
+                    val tvNoPages = TextView(this).apply {
+                        text = "لا توجد صفحات مرتبطة بهذا الحساب"
+                        textSize = 12f
+                        setTextColor(Color.parseColor("#94A3B8"))
+                        setPadding(16, 10, 16, 6)
                     }
-                    val swPage = createCleanPillSwitch(page.isEnabled) { checked ->
-                        db.setPageEnabled(page.id, checked)
-                        val refreshed = db.getAccountById(acc.id) ?: acc
-                        val (newSum, newCol) = buildAccountActiveSummary(refreshed)
-                        tvSummaryBadge.text = newSum
-                        tvSummaryBadge.setTextColor(newCol)
+                    bodyCol.addView(tvNoPages)
+                } else {
+                    for (page in acc.pages) {
+                        val pageRow = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding(24, 10, 8, 10)
+                        }
+                        val tvPageLabel = TextView(this).apply {
+                            text = "🚩 ${page.pageName}"
+                            textSize = 13.5f
+                            setTextColor(Color.parseColor("#334155"))
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                        val swPage = createCleanPillSwitch(page.isEnabled) { checked ->
+                            db.setPageEnabled(page.id, checked)
+                            val refreshed = db.getAccountById(acc.id) ?: acc
+                            val (newSum, newCol) = buildAccountActiveSummary(refreshed, false)
+                            tvSummaryBadge.text = newSum
+                            tvSummaryBadge.setTextColor(newCol)
+                        }
+                        swPage.isEnabled = acc.status != "needs_update"
+                        pageRow.addView(tvPageLabel)
+                        pageRow.addView(swPage)
+                        bodyCol.addView(pageRow)
                     }
-                    swPage.isEnabled = acc.status != "needs_update"
-                    pageRow.addView(tvPageLabel)
-                    pageRow.addView(swPage)
-                    bodyCol.addView(pageRow)
                 }
             }
 
@@ -318,38 +367,80 @@ class PublishActivity : AppCompatActivity() {
             return
         }
 
-        val readyAccounts = db.getAllAccounts().filter { acc ->
-            acc.status != "needs_update" && (acc.publishPersonal || acc.pages.any { it.isEnabled })
-        }
+        val maxAcc = session.getMaxAccounts()
+        val allowPages = session.isPagePostingEnabled()
+
+        val readyAccounts = db.getAllAccounts()
+            .take(maxAcc)
+            .filter { acc ->
+                acc.status != "needs_update" &&
+                    (acc.publishPersonal || (allowPages && acc.pages.any { it.isEnabled }))
+            }
 
         if (readyAccounts.isEmpty()) {
             Toast.makeText(
                 this,
-                "فعّل حساباً واحداً أو صفحة واحدة باللون الأخضر (ON) على الأقل",
+                "فعّل حساباً واحداً أو صفحة مسموحة باللون الأخضر (ON) على الأقل",
                 Toast.LENGTH_LONG
             ).show()
             return
         }
 
-        val intervalSec = etInterval.text.toString().trim().toIntOrNull()?.coerceAtLeast(5) ?: 30
-        val title = etTitle.text.toString().trim().ifEmpty { "حملة نشر (${readyAccounts.size} حسابات)" }
-        val campaignId = db.insertCampaign(title, postText, selectedMediaUris, intervalSec)
+        val activeIds = readyAccounts.map { it.fbUserId }
+        val includesPages = allowPages && readyAccounts.any { acc -> acc.pages.any { it.isEnabled } }
 
-        val svcIntent = Intent(this, PublishForegroundService::class.java).apply {
-            action = PublishForegroundService.ACTION_START
-            putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, campaignId)
-            putExtra(PublishForegroundService.EXTRA_POST_TEXT, postText)
-            putStringArrayListExtra(PublishForegroundService.EXTRA_MEDIA_URIS, ArrayList(selectedMediaUris))
-            putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, intervalSec)
+        btnLaunchRef?.isEnabled = false
+        btnLaunchRef?.text = "⏳ جاري التحقق من الترخيص..."
+
+        lifecycleScope.launch {
+            val code = session.getCode()
+            val authRes = ApiClient.authorizeCampaign(
+                code = code,
+                deviceId = session.getDeviceId(),
+                activeFbIds = activeIds,
+                includesPages = includesPages
+            )
+
+            btnLaunchRef?.isEnabled = true
+            btnLaunchRef?.text = "🚀 إطلاق الحملة الآن (بالخلفية)"
+
+            if (!authRes.optBoolean("ok", false)) {
+                val err = authRes.optString("error", "رفض السيرفر بدء الحملة.")
+                AlertDialog.Builder(this@PublishActivity)
+                    .setTitle("⛔ تعذر بدء الحملة")
+                    .setMessage(err)
+                    .setPositiveButton("حسناً", null)
+                    .show()
+                return@launch
+            }
+
+            session.applyServerPayload(code, authRes)
+
+            val intervalMinsOrSec = etInterval.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 2
+            val intervalSec = (intervalMinsOrSec * 60).coerceAtLeast(15)
+            val title = etTitle.text.toString().trim().ifEmpty { "حملة نشر (${readyAccounts.size} حسابات)" }
+            val campaignId = db.insertCampaign(title, postText, selectedMediaUris, intervalSec)
+
+            val svcIntent = Intent(this@PublishActivity, PublishForegroundService::class.java).apply {
+                action = PublishForegroundService.ACTION_START
+                putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, campaignId)
+                putExtra(PublishForegroundService.EXTRA_POST_TEXT, postText)
+                putStringArrayListExtra(PublishForegroundService.EXTRA_MEDIA_URIS, ArrayList(selectedMediaUris))
+                putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, intervalSec)
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(this@PublishActivity, svcIntent)
+            } else {
+                startService(svcIntent)
+            }
+
+            Toast.makeText(
+                this@PublishActivity,
+                "🚀 بدأ النشر المتتابع (${readyAccounts.size} حسابات في الطابور)",
+                Toast.LENGTH_LONG
+            ).show()
+            finish()
         }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ContextCompat.startForegroundService(this, svcIntent)
-        } else {
-            startService(svcIntent)
-        }
-
-        Toast.makeText(this, "🚀 بدأ النشر المتتابع (${readyAccounts.size} حسابات في الطابور)", Toast.LENGTH_LONG).show()
-        finish()
     }
 }
