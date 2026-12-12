@@ -24,8 +24,9 @@ class GroupScraperActivity : AppCompatActivity() {
     private lateinit var btnStartScroll: MaterialButton
 
     private val handler = Handler(Looper.getMainLooper())
-    private val collectedGroups = linkedMapOf<String, String>() // cleanUrl -> originalName
+    private val collectedGroups = linkedMapOf<String, Pair<String, String>>() // slug -> (cleanUrl, originalName)
     private var accountId: Long = -1L
+    private var accountCategory: String = "كروبات الحساب"
     private var isScraping = false
     private var finished = false
     private var noNewCount = 0
@@ -36,7 +37,7 @@ class GroupScraperActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_group_scraper)
 
-        db = LocalDbHelper(this)
+        db = LocalDbHelper.getInstance(this)
         accountId = intent.getLongExtra("account_id", -1L)
         val acc = db.getAccountById(accountId)
         if (acc == null) {
@@ -44,6 +45,7 @@ class GroupScraperActivity : AppCompatActivity() {
             finish()
             return
         }
+        accountCategory = acc.name
 
         tvStatus = findViewById(R.id.tvScraperStatus)
         tvCount = findViewById(R.id.tvFoundCount)
@@ -52,7 +54,6 @@ class GroupScraperActivity : AppCompatActivity() {
 
         btnStartScroll.setOnClickListener {
             if (isScraping) {
-                // إيقاف التمرير مؤقتاً بدون إغلاق المتصفح
                 isScraping = false
                 handler.removeCallbacksAndMessages(null)
                 btnStartScroll.text = "▶️ سحب"
@@ -66,9 +67,8 @@ class GroupScraperActivity : AppCompatActivity() {
             saveAndExit()
         }
 
-        tvStatus.text = "⏳ جاري فتح قائمة مجموعات (${acc.fbName})..."
+        tvStatus.text = "⏳ جاري فتح قائمة مجموعات (${acc.name})..."
 
-        // حقن الجلسة على نطاق فيسبوك الكامل (سطح المكتب + الموبايل)
         val cm = CookieManager.getInstance()
         cm.removeAllCookies(null)
         cm.flush()
@@ -89,7 +89,6 @@ class GroupScraperActivity : AppCompatActivity() {
             loadWithOverviewMode = true
             builtInZoomControls = true
             displayZoomControls = false
-            // متصفح سطح مكتب لضمان ظهور روابط وأسماء الكروبات الحقيقية
             userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         }
 
@@ -121,6 +120,17 @@ class GroupScraperActivity : AppCompatActivity() {
         tvStatus.text = "🔄 جاري التمرير التلقائي وسحب الكروبات..."
         handler.removeCallbacksAndMessages(null)
         runScrollAndExtractStep()
+    }
+
+    private fun extractSlugAndUrl(rawUrl: String): Pair<String, String>? {
+        val regex = Regex("""/groups/([^/?&#\s]+)""", RegexOption.IGNORE_CASE)
+        val slug = regex.find(rawUrl)?.groupValues?.getOrNull(1)?.trim() ?: return null
+        val bad = setOf(
+            "joins", "feed", "discover", "create", "search", "notifications",
+            "category", "posts", "permalink", "members", "events", "files", "media"
+        )
+        if (slug.lowercase() in bad) return null
+        return slug to "https://m.facebook.com/groups/$slug"
     }
 
     private fun runScrollAndExtractStep() {
@@ -188,7 +198,6 @@ class GroupScraperActivity : AppCompatActivity() {
                     }
                 }
 
-                // تمرير الصفحة للأسفل لجلب بقية المجموعات
                 window.scrollBy(0, 1400);
                 return JSON.stringify(out);
             })();
@@ -204,10 +213,11 @@ class GroupScraperActivity : AppCompatActivity() {
                 val arr = JSONArray(cleanJson)
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
-                    val u = LocalDbHelper.normalizeGroupUrl(obj.optString("url")) ?: continue
+                    val parsed = extractSlugAndUrl(obj.optString("url")) ?: continue
+                    val (slug, cleanUrl) = parsed
                     val n = obj.optString("name").trim()
-                    if (n.length >= 2 && !collectedGroups.containsKey(u)) {
-                        collectedGroups[u] = n
+                    if (n.length >= 2 && !collectedGroups.containsKey(slug)) {
+                        collectedGroups[slug] = cleanUrl to n
                     }
                 }
             } catch (_: Exception) {
@@ -223,7 +233,6 @@ class GroupScraperActivity : AppCompatActivity() {
             }
 
             if (noNewCount >= 4) {
-                // التوقف عند نهاية القائمة بدون إغلاق المتصفح أبداً
                 isScraping = false
                 btnStartScroll.text = "▶️ سحب"
                 tvStatus.text = if (afterSize > 0) {
@@ -243,13 +252,13 @@ class GroupScraperActivity : AppCompatActivity() {
         finished = true
         isScraping = false
         handler.removeCallbacksAndMessages(null)
-        var added = 0
-        for ((url, name) in collectedGroups) {
-            if (db.addGroup(accountId, url, name, "account")) added++
+        for ((slug, pair) in collectedGroups) {
+            val (cleanUrl, name) = pair
+            db.insertOrUpdateGroup(slug, name, cleanUrl, accountCategory)
         }
         Toast.makeText(
             this,
-            "✅ تم حفظ $added كروب جديد (إجمالي المسحوب بدون تكرار: ${collectedGroups.size})",
+            "✅ تم حفظ ${collectedGroups.size} كروب بنجاح",
             Toast.LENGTH_LONG
         ).show()
         finish()
