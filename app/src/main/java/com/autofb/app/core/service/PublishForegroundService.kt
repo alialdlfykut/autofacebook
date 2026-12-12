@@ -70,7 +70,8 @@ class PublishForegroundService : Service() {
         val pageId: String,
         val groupId: String,
         val groupName: String,
-        val groupUrl: String
+        val groupUrl: String,
+        val variantIndex: Int = -1
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
             put("task_id", taskId)
@@ -82,6 +83,7 @@ class PublishForegroundService : Service() {
             put("group_id", groupId)
             put("group_name", groupName)
             put("group_url", groupUrl)
+            put("variant_index", variantIndex)
         }
 
         companion object {
@@ -94,13 +96,14 @@ class PublishForegroundService : Service() {
                 pageId = obj.optString("page_id", ""),
                 groupId = obj.optString("group_id", ""),
                 groupName = obj.optString("group_name", ""),
-                groupUrl = obj.optString("group_url", "")
+                groupUrl = obj.optString("group_url", ""),
+                variantIndex = obj.optInt("variant_index", -1)
             )
         }
     }
 
     private sealed class PostOutcome {
-        object Success : PostOutcome()
+        data class Success(val postUrl: String, val pendingApproval: Boolean) : PostOutcome()
         data class AccountFatalError(val reason: String) : PostOutcome()
         data class GroupMinorError(val reason: String) : PostOutcome()
     }
@@ -155,7 +158,6 @@ class PublishForegroundService : Service() {
                     stopSelf()
                 }
             } else {
-                // إيقاف طوارئ عام لكل الحملات الجارية
                 db.getAllCampaigns().filter { it.status == "running" || it.status == "paused" }.forEach {
                     db.updateCampaignProgress(it.id, "stopped", it.successCount, it.failCount)
                 }
@@ -182,6 +184,25 @@ class PublishForegroundService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun resolvePostTextForTask(campaignId: Long, fallbackPostText: String, task: QueueTaskItem, stepCounter: Int): String {
+        val extra = db.getRowExtraObject("campaigns", campaignId)
+        val variantsArr = extra.optJSONArray("variants")
+        if (variantsArr != null && variantsArr.length() > 0) {
+            val validList = mutableListOf<String>()
+            for (i in 0 until variantsArr.length()) {
+                val t = variantsArr.optString(i, "").trim()
+                if (t.isNotEmpty()) validList.add(t)
+            }
+            if (validList.isNotEmpty()) {
+                if (task.variantIndex in validList.indices) {
+                    return validList[task.variantIndex]
+                }
+                return validList[stepCounter % validList.size]
+            }
+        }
+        return fallbackPostText
+    }
+
     private suspend fun runSequentialQueue(
         campaignId: Long,
         fallbackPostText: String,
@@ -204,7 +225,6 @@ class PublishForegroundService : Service() {
         var successTotal = initialCamp?.successCount ?: 0
         var failTotal = initialCamp?.failCount ?: 0
 
-        // بناء أو استرجاع طابور المهام المتبقية من extra_json
         var remainingTasks = withContext(Dispatchers.IO) {
             loadOrBuildRemainingTasks(campaignId)
         }
@@ -223,7 +243,6 @@ class PublishForegroundService : Service() {
         val activeIds = remainingTasks.map { it.fbUserId }.distinct()
         val includesPages = remainingTasks.any { it.pageId.isNotEmpty() }
 
-        // 1. فحص لحظي صارم عند بدء/استئناف الحملة
         val startAuth = ApiClient.authorizeCampaign(code, deviceId, activeIds, includesPages)
         if (!startAuth.optBoolean("ok", false)) {
             withContext(Dispatchers.IO) {
@@ -244,10 +263,10 @@ class PublishForegroundService : Service() {
         var currentOpenedAccountId = -1L
         var lastServerCheckAtMs = System.currentTimeMillis()
         var stopStatusToPersist = "completed"
+        var stepIndex = 0
 
         try {
             while (true) {
-                // إعادة قراءة الحالة والطابور لحظياً لدعم الإيقاف المؤقت أو حذف كروبات من الطابور أثناء التشغيل
                 val liveCamp: CampaignItem? = withContext(Dispatchers.IO) {
                     db.getAllCampaigns().find { it.id == campaignId }
                 }
@@ -260,7 +279,7 @@ class PublishForegroundService : Service() {
                     break
                 }
 
-                val currentPostText = liveCamp.postText.ifBlank { activePostText }
+                val basePostText = liveCamp.postText.ifBlank { activePostText }
                 val currentIntervalSec = liveCamp.intervalSeconds.coerceAtLeast(10)
 
                 remainingTasks = withContext(Dispatchers.IO) {
@@ -272,8 +291,10 @@ class PublishForegroundService : Service() {
                 }
 
                 val task = remainingTasks.first()
+                val currentPostText = withContext(Dispatchers.IO) {
+                    resolvePostTextForTask(campaignId, basePostText, task, stepIndex++)
+                }
 
-                // فحص السيرفر الدوري كل 3 دقائق أثناء استمرار الحملة
                 if (System.currentTimeMillis() - lastServerCheckAtMs > 180_000L) {
                     val midAuth = ApiClient.verifyDuringCampaign(
                         code = code,
@@ -314,7 +335,6 @@ class PublishForegroundService : Service() {
                     continue
                 }
 
-                // تبديل الجلسة المعزولة عند تغير الحساب
                 if (currentOpenedAccountId != account.id) {
                     if (currentOpenedAccountId != -1L) {
                         closeAndWipeSession()
@@ -329,14 +349,23 @@ class PublishForegroundService : Service() {
                 updateNotification("${account.name} ➔ ${task.groupName} (متبقي ${remainingTasks.size})")
                 val outcome = publishSinglePost(account, task, currentPostText)
 
-                // إزالة المهمة المنفذة من الطابور المتبقي
                 withContext(Dispatchers.IO) {
                     removeTaskFromQueue(campaignId, task.taskId)
                 }
 
+                val normalizedGroupUrl = normalizeFacebookUrl(
+                    if (task.groupUrl.startsWith("http")) task.groupUrl else "https://www.facebook.com/groups/${task.groupId}/"
+                )
+
                 when (outcome) {
                     is PostOutcome.Success -> {
                         successTotal++
+                        val finalPostUrl = normalizeFacebookUrl(outcome.postUrl.ifBlank { normalizedGroupUrl })
+                        val statusMsg = if (outcome.pendingApproval) {
+                            "تم إرسال المنشور وبانتظار موافقة الأدمن\nالرابط: $finalPostUrl"
+                        } else {
+                            "تم النشر بنجاح\nالرابط: $finalPostUrl"
+                        }
                         withContext(Dispatchers.IO) {
                             db.addPublishLog(
                                 campaignId,
@@ -344,7 +373,16 @@ class PublishForegroundService : Service() {
                                 task.identityLabel,
                                 task.groupName,
                                 "success",
-                                "تم النشر بنجاح"
+                                statusMsg
+                            )
+                            saveSuccessLinkEntry(
+                                campaignId = campaignId,
+                                groupName = task.groupName,
+                                groupUrl = normalizedGroupUrl,
+                                postUrl = finalPostUrl,
+                                pendingApproval = outcome.pendingApproval,
+                                accountName = account.name,
+                                identityName = task.identityLabel
                             )
                             db.updateCampaignProgress(campaignId, "running", successTotal, failTotal)
                         }
@@ -420,6 +458,37 @@ class PublishForegroundService : Service() {
         }
     }
 
+    private fun normalizeFacebookUrl(raw: String): String {
+        return raw
+            .replace("mbasic.facebook.com", "www.facebook.com")
+            .replace("m.facebook.com", "www.facebook.com")
+            .trim()
+    }
+
+    private fun saveSuccessLinkEntry(
+        campaignId: Long,
+        groupName: String,
+        groupUrl: String,
+        postUrl: String,
+        pendingApproval: Boolean,
+        accountName: String,
+        identityName: String
+    ) {
+        val extra = db.getRowExtraObject("campaigns", campaignId)
+        val arr = extra.optJSONArray("success_posts") ?: JSONArray()
+        val entry = JSONObject().apply {
+            put("group_name", groupName)
+            put("group_url", groupUrl)
+            put("post_url", postUrl)
+            put("pending_approval", pendingApproval)
+            put("account_name", accountName)
+            put("identity_name", identityName)
+            put("timestamp", System.currentTimeMillis())
+        }
+        arr.put(entry)
+        db.setRowExtraField("campaigns", campaignId, "success_posts", arr)
+    }
+
     private fun loadOrBuildRemainingTasks(campaignId: Long): List<QueueTaskItem> {
         val existing = readRemainingTasksFromDb(campaignId)
         if (existing.isNotEmpty()) return existing
@@ -437,7 +506,7 @@ class PublishForegroundService : Service() {
         val built = mutableListOf<QueueTaskItem>()
         var seq = 1
         for (account in accountsQueue) {
-            val identities = mutableListOf<Pair<String, String>>() // label to pageId
+            val identities = mutableListOf<Pair<String, String>>()
             if (account.publishPersonal) {
                 identities.add("الحساب الشخصي (${account.name})" to "")
             }
@@ -552,9 +621,7 @@ class PublishForegroundService : Service() {
     ): PostOutcome {
         val wv = hiddenWebView ?: return PostOutcome.AccountFatalError("تعذر تهيئة متصفح الجلسة")
         val targetUrl = if (task.groupUrl.startsWith("http")) {
-            task.groupUrl
-                .replace("mbasic.facebook.com", "www.facebook.com")
-                .replace("m.facebook.com", "www.facebook.com")
+            normalizeFacebookUrl(task.groupUrl)
         } else {
             "https://www.facebook.com/groups/${task.groupId}/"
         }
@@ -579,7 +646,6 @@ class PublishForegroundService : Service() {
                         startedPosting = true
                         val escapedText = JSONObject.quote(postText)
 
-                        // الخطوة 1: فتح مربع إنشاء المنشور في واجهة فيسبوك الحديثة
                         Handler(Looper.getMainLooper()).postDelayed({
                             view?.evaluateJavascript(
                                 """
@@ -619,7 +685,6 @@ class PublishForegroundService : Service() {
                                     return@evaluateJavascript
                                 }
 
-                                // الخطوة 2: إدخال النص داخل محرر فيسبوك
                                 Handler(Looper.getMainLooper()).postDelayed({
                                     view.evaluateJavascript(
                                         """
@@ -651,7 +716,6 @@ class PublishForegroundService : Service() {
                                             return@evaluateJavascript
                                         }
 
-                                        // الخطوة 3: الضغط على زر «نشر / Post»
                                         Handler(Looper.getMainLooper()).postDelayed({
                                             view.evaluateJavascript(
                                                 """
@@ -676,10 +740,57 @@ class PublishForegroundService : Service() {
                                                 val cleanClick = clickRes?.trim('"') ?: ""
                                                 if (cleanClick == "CLICKED_POST") {
                                                     Handler(Looper.getMainLooper()).postDelayed({
-                                                        if (!deferred.isCompleted) {
-                                                            deferred.complete(PostOutcome.Success)
+                                                        view.evaluateJavascript(
+                                                            """
+                                                            (function() {
+                                                                var bodyTxt = document.body.innerText || '';
+                                                                var isPending = bodyTxt.indexOf('موافقة المسؤول') !== -1 ||
+                                                                                bodyTxt.indexOf('موافقة المشرف') !== -1 ||
+                                                                                bodyTxt.indexOf('قيد المراجعة') !== -1 ||
+                                                                                bodyTxt.indexOf('pending approval') !== -1 ||
+                                                                                bodyTxt.indexOf('submitted for approval') !== -1;
+                                                                var postUrl = '';
+                                                                if (window.location.href && (window.location.href.indexOf('/posts/') !== -1 || window.location.href.indexOf('/permalink/') !== -1)) {
+                                                                    postUrl = window.location.href;
+                                                                }
+                                                                if (!postUrl) {
+                                                                    var links = Array.from(document.querySelectorAll('a[href*="/posts/"], a[href*="/permalink/"], a[href*="story_fbid="]'));
+                                                                    for (var i = 0; i < links.length; i++) {
+                                                                        var h = links[i].href || '';
+                                                                        if (h.indexOf('facebook.com') !== -1) {
+                                                                            postUrl = h.split('?')[0];
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if (!postUrl && isPending) {
+                                                                    var base = window.location.href.split('?')[0].replace(/\/+$/, '');
+                                                                    if (base.indexOf('/groups/') !== -1) {
+                                                                        postUrl = base + '/my_pending_content';
+                                                                    }
+                                                                }
+                                                                return JSON.stringify({ pending: isPending, url: postUrl });
+                                                            })();
+                                                            """.trimIndent()
+                                                        ) { infoRaw ->
+                                                            var extractedUrl = ""
+                                                            var isPending = false
+                                                            runCatching {
+                                                                val unquoted = JSONObject("{\"v\":$infoRaw}").optString("v", "{}")
+                                                                val obj = JSONObject(unquoted)
+                                                                isPending = obj.optBoolean("pending", false)
+                                                                extractedUrl = obj.optString("url", "")
+                                                            }
+                                                            if (!deferred.isCompleted) {
+                                                                deferred.complete(
+                                                                    PostOutcome.Success(
+                                                                        postUrl = extractedUrl.ifBlank { targetUrl },
+                                                                        pendingApproval = isPending
+                                                                    )
+                                                                )
+                                                            }
                                                         }
-                                                    }, 4500L)
+                                                    }, 4800L)
                                                 } else {
                                                     if (!deferred.isCompleted) {
                                                         deferred.complete(PostOutcome.GroupMinorError("تعذر الضغط على زر النشر ($cleanClick)"))
