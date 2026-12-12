@@ -1,5 +1,8 @@
 package com.autofb.app.features.publish
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
@@ -11,6 +14,7 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -65,31 +69,41 @@ class PublishActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        if (!SessionManager.isVerifiedInMemory) {
-            startActivity(Intent(this, SplashActivity::class.java))
-            finish()
-            return
+        try {
+            if (!SessionManager.isVerifiedInMemory) {
+                startActivity(Intent(this, SplashActivity::class.java))
+                finish()
+                return
+            }
+
+            setContentView(R.layout.activity_publish)
+
+            db = LocalDbHelper.getInstance(this)
+            session = SessionManager(this)
+
+            bindViews()
+            renderCollapsibleAccountCards()
+        } catch (t: Throwable) {
+            showCrashDetails("خطأ أثناء فتح قسم النشر (PublishActivity)", t)
         }
-
-        setContentView(R.layout.activity_publish)
-
-        db = LocalDbHelper.getInstance(this)
-        session = SessionManager(this)
-
-        bindViews()
-        renderCollapsibleAccountCards()
     }
 
     override fun onResume() {
         super.onResume()
-        if (!SessionManager.isVerifiedInMemory) {
-            startActivity(Intent(this, SplashActivity::class.java))
-            finish()
-            return
+        try {
+            if (!SessionManager.isVerifiedInMemory) {
+                startActivity(Intent(this, SplashActivity::class.java))
+                finish()
+                return
+            }
+            if (!::db.isInitialized) db = LocalDbHelper.getInstance(this)
+            if (!::session.isInitialized) session = SessionManager(this)
+            val groupsCnt = db.getSelectedGroups().size
+            tvGroupsCount.text = "🎯 الكروبات المستهدفة المحددة: $groupsCnt كروب"
+            renderCollapsibleAccountCards()
+        } catch (t: Throwable) {
+            showCrashDetails("خطأ أثناء تحديث بيانات قسم النشر", t)
         }
-        val groupsCnt = db.getSelectedGroups().size
-        tvGroupsCount.text = "🎯 الكروبات المستهدفة المحددة: $groupsCnt كروب"
-        renderCollapsibleAccountCards()
     }
 
     private fun bindViews() {
@@ -107,11 +121,16 @@ class PublishActivity : AppCompatActivity() {
         if (existingContainer != null) {
             accountsCardsContainer = existingContainer
         } else {
-            val root = findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as LinearLayout
+            val contentView = findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+            val targetParent = when (contentView) {
+                is LinearLayout -> contentView
+                is ScrollView -> contentView.getChildAt(0) as? LinearLayout
+                else -> null
+            }
             accountsCardsContainer = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
             }
-            root.addView(accountsCardsContainer)
+            targetParent?.addView(accountsCardsContainer)
         }
 
         findViewById<Button?>(R.id.btnPickMedia)?.setOnClickListener {
@@ -135,8 +154,10 @@ class PublishActivity : AppCompatActivity() {
             trackTintList = null
             thumbTintList = null
             layoutDirection = View.LAYOUT_DIRECTION_LTR
-            trackDrawable = ContextCompat.getDrawable(this@PublishActivity, R.drawable.bg_toggle_track)
-            thumbDrawable = ContextCompat.getDrawable(this@PublishActivity, R.drawable.bg_toggle_thumb)
+            runCatching {
+                trackDrawable = ContextCompat.getDrawable(this@PublishActivity, R.drawable.bg_toggle_track)
+                thumbDrawable = ContextCompat.getDrawable(this@PublishActivity, R.drawable.bg_toggle_thumb)
+            }
             isChecked = initialChecked
             setOnCheckedChangeListener { _, checked ->
                 onToggle(checked)
@@ -271,14 +292,13 @@ class PublishActivity : AppCompatActivity() {
 
             if (isFrozenByPlan) {
                 val tvFrozen = TextView(this).apply {
-                    text = "🔒 هذا الحساب مجمد لتجاوزه حد باقتك (${session.getPlanName()}: $maxAcc حسابات)."
+                    text = "🔒 هذا الحساب مجمد لتجاوزه حد باقتك (${session.getPlanName()}:$maxAcc حسابات)."
                     textSize = 12.5f
                     setTextColor(Color.parseColor("#DC2626"))
                     setPadding(8, 10, 8, 10)
                 }
                 bodyCol.addView(tvFrozen)
             } else {
-                // صف الحساب الشخصي
                 val personalRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -303,7 +323,6 @@ class PublishActivity : AppCompatActivity() {
                 personalRow.addView(swPersonal)
                 bodyCol.addView(personalRow)
 
-                // قسم الصفحات المرتبطة بالحساب
                 if (!allowPages) {
                     val tvLockedPages = TextView(this).apply {
                         text = "🔒 النشر بالصفحات مقفول في باقتك الحالية (${session.getPlanName()})"
@@ -393,54 +412,89 @@ class PublishActivity : AppCompatActivity() {
         btnLaunchRef?.text = "⏳ جاري التحقق من الترخيص..."
 
         lifecycleScope.launch {
-            val code = session.getCode()
-            val authRes = ApiClient.authorizeCampaign(
-                code = code,
-                deviceId = session.getDeviceId(),
-                activeFbIds = activeIds,
-                includesPages = includesPages
-            )
+            try {
+                val code = session.getCode()
+                val authRes = ApiClient.authorizeCampaign(
+                    code = code,
+                    deviceId = session.getDeviceId(),
+                    activeFbIds = activeIds,
+                    includesPages = includesPages
+                )
 
-            btnLaunchRef?.isEnabled = true
-            btnLaunchRef?.text = "🚀 إطلاق الحملة الآن (بالخلفية)"
+                btnLaunchRef?.isEnabled = true
+                btnLaunchRef?.text = "🚀 إطلاق الحملة الآن (بالخلفية)"
 
-            if (!authRes.optBoolean("ok", false)) {
-                val err = authRes.optString("error", "رفض السيرفر بدء الحملة.")
-                AlertDialog.Builder(this@PublishActivity)
-                    .setTitle("⛔ تعذر بدء الحملة")
-                    .setMessage(err)
-                    .setPositiveButton("حسناً", null)
-                    .show()
-                return@launch
+                if (!authRes.optBoolean("ok", false)) {
+                    val err = authRes.optString("error", "رفض السيرفر بدء الحملة.")
+                    AlertDialog.Builder(this@PublishActivity)
+                        .setTitle("⛔ تعذر بدء الحملة")
+                        .setMessage(err)
+                        .setPositiveButton("حسناً", null)
+                        .show()
+                    return@launch
+                }
+
+                session.applyServerPayload(code, authRes)
+
+                val intervalMinsOrSec = etInterval.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 2
+                val intervalSec = (intervalMinsOrSec * 60).coerceAtLeast(15)
+                val title = etTitle.text.toString().trim().ifEmpty { "حملة نشر (${readyAccounts.size} حسابات)" }
+                val campaignId = db.insertCampaign(title, postText, selectedMediaUris, intervalSec)
+
+                val svcIntent = Intent(this@PublishActivity, PublishForegroundService::class.java).apply {
+                    action = PublishForegroundService.ACTION_START
+                    putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, campaignId)
+                    putExtra(PublishForegroundService.EXTRA_POST_TEXT, postText)
+                    putStringArrayListExtra(PublishForegroundService.EXTRA_MEDIA_URIS, ArrayList(selectedMediaUris))
+                    putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, intervalSec)
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ContextCompat.startForegroundService(this@PublishActivity, svcIntent)
+                } else {
+                    startService(svcIntent)
+                }
+
+                Toast.makeText(
+                    this@PublishActivity,
+                    "🚀 بدأ النشر المتتابع (${readyAccounts.size} حسابات في الطابور)",
+                    Toast.LENGTH_LONG
+                ).show()
+                finish()
+            } catch (t: Throwable) {
+                btnLaunchRef?.isEnabled = true
+                btnLaunchRef?.text = "🚀 إطلاق الحملة الآن (بالخلفية)"
+                showCrashDetails("خطأ أثناء إطلاق الحملة", t)
             }
+        }
+    }
 
-            session.applyServerPayload(code, authRes)
-
-            val intervalMinsOrSec = etInterval.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 2
-            val intervalSec = (intervalMinsOrSec * 60).coerceAtLeast(15)
-            val title = etTitle.text.toString().trim().ifEmpty { "حملة نشر (${readyAccounts.size} حسابات)" }
-            val campaignId = db.insertCampaign(title, postText, selectedMediaUris, intervalSec)
-
-            val svcIntent = Intent(this@PublishActivity, PublishForegroundService::class.java).apply {
-                action = PublishForegroundService.ACTION_START
-                putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, campaignId)
-                putExtra(PublishForegroundService.EXTRA_POST_TEXT, postText)
-                putStringArrayListExtra(PublishForegroundService.EXTRA_MEDIA_URIS, ArrayList(selectedMediaUris))
-                putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, intervalSec)
+    private fun showCrashDetails(title: String, throwable: Throwable) {
+        val details = buildString {
+            appendLine(title)
+            appendLine("--------------------")
+            appendLine("${throwable::class.java.name}:${throwable.message}")
+            throwable.cause?.let { c ->
+                appendLine("Caused by: ${c::class.java.name}:${c.message}")
             }
+            appendLine()
+            appendLine(throwable.stackTraceToString().take(2500))
+        }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ContextCompat.startForegroundService(this@PublishActivity, svcIntent)
-            } else {
-                startService(svcIntent)
-            }
+        val scroll = ScrollView(this)
+        val tv = TextView(this).apply {
+            text = details
+            textSize = 12f
+            setPadding(32, 32, 32, 32)
+            setTextIsSelectable(true)
+        }
+        scroll.addView(tv)
+        setContentView(scroll)
 
-            Toast.makeText(
-                this@PublishActivity,
-                "🚀 بدأ النشر المتتابع (${readyAccounts.size} حسابات في الطابور)",
-                Toast.LENGTH_LONG
-            ).show()
-            finish()
+        runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("AutoFB_Error", details))
+            Toast.makeText(this, "تم نسخ تفاصيل الخطأ تلقائياً، الصقها وأرسلها لي.", Toast.LENGTH_LONG).show()
         }
     }
 }
