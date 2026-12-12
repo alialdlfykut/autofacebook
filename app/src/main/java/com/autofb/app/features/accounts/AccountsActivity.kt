@@ -17,16 +17,21 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.cardview.widget.CardView
+import androidx.lifecycle.lifecycleScope
 import com.autofb.app.R
+import com.autofb.app.core.api.ApiClient
 import com.autofb.app.core.storage.FbAccountItem
 import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.core.storage.SessionManager
+import com.autofb.app.ui.splash.SplashActivity
+import kotlinx.coroutines.launch
 
 class AccountsActivity : AppCompatActivity() {
 
     private lateinit var db: LocalDbHelper
     private lateinit var session: SessionManager
     private lateinit var listContainer: LinearLayout
+    private lateinit var tvSubscriptionCard: TextView
     private lateinit var tvCounter: TextView
     private lateinit var btnAddAccount: Button
 
@@ -39,6 +44,13 @@ class AccountsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        if (!SessionManager.isVerifiedInMemory) {
+            startActivity(Intent(this, SplashActivity::class.java))
+            finish()
+            return
+        }
+
         setContentView(R.layout.activity_accounts)
 
         db = LocalDbHelper.getInstance(this)
@@ -50,7 +62,30 @@ class AccountsActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!SessionManager.isVerifiedInMemory) {
+            startActivity(Intent(this, SplashActivity::class.java))
+            finish()
+            return
+        }
+        syncWithServerAndRender()
+    }
+
+    private fun syncWithServerAndRender() {
         renderAccountsList()
+        lifecycleScope.launch {
+            val code = session.getCode()
+            if (code.isEmpty()) return@launch
+            val localIds = db.getAllAccounts().map { it.fbUserId }
+            val res = ApiClient.verifySession(code, session.getDeviceId(), localIds)
+            if (res.optBoolean("ok", false)) {
+                session.applyServerPayload(code, res)
+                renderAccountsList()
+            } else if (!res.optBoolean("network_error", false)) {
+                session.clearSession()
+                startActivity(Intent(this@AccountsActivity, SplashActivity::class.java))
+                finish()
+            }
+        }
     }
 
     private fun buildDynamicUiIfNeeded() {
@@ -60,14 +95,31 @@ class AccountsActivity : AppCompatActivity() {
             root.orientation = LinearLayout.VERTICAL
             root.setPadding(28, 28, 28, 28)
 
+            // بطاقة تفاصيل الاشتراك والتنبيه الصريح أعلى الشاشة
+            val policyCard = CardView(this).apply {
+                radius = 20f
+                cardElevation = 3f
+                useCompatPadding = true
+                setCardBackgroundColor(Color.parseColor("#0F172A"))
+            }
+            tvSubscriptionCard = TextView(this).apply {
+                textSize = 13f
+                setTextColor(Color.parseColor("#F8FAFC"))
+                setPadding(24, 20, 24, 20)
+            }
+            policyCard.addView(tvSubscriptionCard)
+            root.addView(policyCard)
+
             val header = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 14, 0, 8)
             }
 
             tvCounter = TextView(this).apply {
-                textSize = 16f
+                textSize = 15.5f
                 setTextColor(Color.parseColor("#1E293B"))
+                paint.isFakeBoldText = true
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
 
@@ -86,7 +138,7 @@ class AccountsActivity : AppCompatActivity() {
                 text = "💤 جميع الحسابات محفوظة بوضع خامل ولا تُفتح إلا وقت دورها في النشر"
                 textSize = 12f
                 setTextColor(Color.parseColor("#64748B"))
-                setPadding(0, 10, 0, 18)
+                setPadding(0, 4, 0, 14)
             }
             root.addView(subHint)
 
@@ -105,15 +157,20 @@ class AccountsActivity : AppCompatActivity() {
     }
 
     private fun onAddAccountClicked(targetAccount: FbAccountItem? = null) {
-        val maxAcc = session.getMaxAccounts().coerceAtMost(10)
+        val maxAcc = session.getMaxAccounts()
         val currentCount = db.getAccountsCount()
+        val remainingSwaps = session.getRemainingSwaps()
 
-        if (targetAccount == null && currentCount >= maxAcc) {
-            Toast.makeText(
-                this,
-                "وصلت للحد الأقصى المسموح ($maxAcc حسابات). احذف حساباً لإضافة غيره.",
-                Toast.LENGTH_LONG
-            ).show()
+        // إذا كان يضيف حساباً جديداً والمقاعد ممتلئة ورصيد التبديل صفر -> يمنع
+        if (targetAccount == null && currentCount >= maxAcc && remainingSwaps <= 0) {
+            AlertDialog.Builder(this)
+                .setTitle("⛔ اكتمل الحد ونفد رصيد التبديل")
+                .setMessage(
+                    "لقد وصلت للحد الأقصى في باقتك ($maxAcc حسابات) ورصيد التبديل لديك (0).\n" +
+                    "يمكنك فقط تحديث جلسة أحد حساباتك الحالية مجاناً، أو طلب إضافة حسابات من الإدارة."
+                )
+                .setPositiveButton("حسناً", null)
+                .show()
             return
         }
 
@@ -122,9 +179,9 @@ class AccountsActivity : AppCompatActivity() {
             "🍪 تسجيل الدخول بلصق الكوكيز (JSON أو نصي)"
         )
         val dialogTitle = if (targetAccount != null) {
-            "تحديث جلسة: ${targetAccount.name}"
+            "تحديث جلسة: ${targetAccount.name} (مجاني)"
         } else {
-            "اختر طريقة إضافة الحساب (${currentCount + 1}/$maxAcc)"
+            "إضافة حساب فيسبوك (التبديل المتبقي: $remainingSwaps)"
         }
 
         AlertDialog.Builder(this)
@@ -208,8 +265,22 @@ class AccountsActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun renderSubscriptionBanner() {
+        val pagesTxt = if (session.isPagePostingEnabled()) "مفعّلة ✅" else "مقفولة ❌"
+        val expTxt = if (session.getExpiresAt().isNotEmpty()) " | الانتهاء: ${session.getExpiresAt()}" else ""
+        tvSubscriptionCard.text = buildString {
+            append("👤 المشترك: ${session.getCustomerName().ifEmpty { "مشترك مفعل" }}\n")
+            append("💎 الباقة: ${session.getPlanName()} | الحسابات: ${session.getMaxAccounts()} | الصفحات: $pagesTxt\n")
+            append("🔄 رصيد التبديل المتبقي: ${session.getRemainingSwaps()} من ${session.getTotalSwaps()}$expTxt\n\n")
+            append("⚠️ تنبيه السياسة: تبديل الحسابات محدود حسب باقتك (${session.getTotalSwaps()} مرات). ")
+            append("تعطل الحساب أو حظره من فيسبوك مسؤولية المشترك، وتحديث نفس الحساب لا يستهلك من الرصيد.")
+        }
+    }
+
     private fun renderAccountsList() {
-        val maxAcc = session.getMaxAccounts().coerceAtMost(10)
+        renderSubscriptionBanner()
+
+        val maxAcc = session.getMaxAccounts()
         val accounts = db.getAllAccounts()
         tvCounter.text = "الحسابات المضافة (${accounts.size} / $maxAcc)"
         listContainer.removeAllViews()
@@ -226,12 +297,18 @@ class AccountsActivity : AppCompatActivity() {
         }
 
         for ((index, acc) in accounts.withIndex()) {
+            val isFrozenByPlan = index >= maxAcc
+
             val card = CardView(this).apply {
                 radius = 22f
                 cardElevation = 4f
                 useCompatPadding = true
                 setCardBackgroundColor(
-                    if (acc.status == "needs_update") Color.parseColor("#FEF2F2") else Color.WHITE
+                    when {
+                        isFrozenByPlan -> Color.parseColor("#FFF1F2")
+                        acc.status == "needs_update" -> Color.parseColor("#FEF2F2")
+                        else -> Color.WHITE
+                    }
                 )
             }
 
@@ -246,19 +323,26 @@ class AccountsActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
             val tvName = TextView(this).apply {
-                text = "${index + 1}. 👤 ${acc.name}"
+                text = if (isFrozenByPlan) "${index + 1}. 🔒 ${acc.name}" else "${index + 1}. 👤 ${acc.name}"
                 textSize = 15f
                 setTextColor(Color.parseColor("#0F172A"))
                 paint.isFakeBoldText = true
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             val tvStatus = TextView(this).apply {
-                if (acc.status == "needs_update") {
-                    text = "⚠️ يحتاج تحديث"
-                    setTextColor(Color.parseColor("#DC2626"))
-                } else {
-                    text = "💤 جاهز (خامل)"
-                    setTextColor(Color.parseColor("#16A34A"))
+                when {
+                    isFrozenByPlan -> {
+                        text = "🔒 مقفل حسب الباقة"
+                        setTextColor(Color.parseColor("#DC2626"))
+                    }
+                    acc.status == "needs_update" -> {
+                        text = "⚠️ يحتاج تحديث"
+                        setTextColor(Color.parseColor("#DC2626"))
+                    }
+                    else -> {
+                        text = "💤 جاهز (خامل)"
+                        setTextColor(Color.parseColor("#16A34A"))
+                    }
                 }
                 textSize = 12f
                 paint.isFakeBoldText = true
@@ -276,8 +360,15 @@ class AccountsActivity : AppCompatActivity() {
             }
             body.addView(tvNote)
 
-            // سبب التوقف إن وجد
-            if (acc.status == "needs_update" && acc.errorReason.isNotEmpty()) {
+            if (isFrozenByPlan) {
+                val tvFrozenHint = TextView(this).apply {
+                    text = "هذا الحساب يتجاوز الحد المسموح لباقتك ($maxAcc) ولن يشارك في النشر."
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#B91C1C"))
+                    setPadding(0, 2, 0, 8)
+                }
+                body.addView(tvFrozenHint)
+            } else if (acc.status == "needs_update" && acc.errorReason.isNotEmpty()) {
                 val tvErr = TextView(this).apply {
                     text = "السبب: ${acc.errorReason}"
                     textSize = 12f
@@ -291,7 +382,8 @@ class AccountsActivity : AppCompatActivity() {
             val pagesSummary = if (acc.pages.isEmpty()) {
                 "🚩 الصفحات المرتبطة: لا توجد صفحات مستخرجة"
             } else {
-                "🚩 الصفحات (${acc.pages.size}): " + acc.pages.joinToString("، ") { it.pageName }
+                val lockSuffix = if (!session.isPagePostingEnabled()) " [مقفولة حسب الباقة]" else ""
+                "🚩 الصفحات (${acc.pages.size})$lockSuffix: " + acc.pages.joinToString("، ") { it.pageName }
             }
             val tvPages = TextView(this).apply {
                 text = pagesSummary
@@ -309,16 +401,18 @@ class AccountsActivity : AppCompatActivity() {
             val btnUpdate = Button(this).apply {
                 text = if (acc.status == "needs_update") "🔄 تحديث الجلسة الآن" else "🔄 تحديث"
                 textSize = 11f
+                isEnabled = !isFrozenByPlan
                 setBackgroundColor(
-                    if (acc.status == "needs_update") Color.parseColor("#DC2626") else Color.parseColor("#E2E8F0")
+                    if (acc.status == "needs_update" && !isFrozenByPlan) Color.parseColor("#DC2626") else Color.parseColor("#E2E8F0")
                 )
-                setTextColor(if (acc.status == "needs_update") Color.WHITE else Color.parseColor("#1E293B"))
+                setTextColor(if (acc.status == "needs_update" && !isFrozenByPlan) Color.WHITE else Color.parseColor("#1E293B"))
                 setOnClickListener { onAddAccountClicked(acc) }
             }
 
             val btnPages = Button(this).apply {
                 text = "🚩 الصفحات"
                 textSize = 11f
+                isEnabled = !isFrozenByPlan
                 setOnClickListener {
                     val intent = Intent(this@AccountsActivity, FbLoginActivity::class.java).apply {
                         putExtra(FbLoginActivity.EXTRA_MODE, "refresh_pages")
@@ -342,8 +436,11 @@ class AccountsActivity : AppCompatActivity() {
                 setTextColor(Color.parseColor("#DC2626"))
                 setOnClickListener {
                     AlertDialog.Builder(this@AccountsActivity)
-                        .setTitle("حذف الحساب")
-                        .setMessage("هل تريد حذف (${acc.name}) وجميع صفحاته من التطبيق؟")
+                        .setTitle("حذف الحساب من الجهاز")
+                        .setMessage(
+                            "تنبيه: حذف (${acc.name}) يزيله من القائمة المحلية فقط، بينما يبقى مقعده محجوزاً برقم الـ ID القديم على السيرفر.\n" +
+                            "إضافة حساب جديد برقم مختلف ستخصم 1 من رصيد التبديل (${session.getRemainingSwaps()}). هل تريد الحذف؟"
+                        )
                         .setPositiveButton("حذف") { _, _ ->
                             db.deleteAccount(acc.id)
                             renderAccountsList()
