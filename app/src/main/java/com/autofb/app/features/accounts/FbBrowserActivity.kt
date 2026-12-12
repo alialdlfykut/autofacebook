@@ -37,7 +37,7 @@ class FbBrowserActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val db = LocalDbHelper(this)
+        val db = LocalDbHelper.getInstance(this)
         val accountId = intent.getLongExtra("account_id", -1L)
         val startUrl = intent.getStringExtra("target_url") ?: "https://www.facebook.com/"
         val account = if (accountId != -1L) db.getAccountById(accountId) else db.getAllAccounts().firstOrNull()
@@ -54,7 +54,7 @@ class FbBrowserActivity : AppCompatActivity() {
         }
 
         val tvTitle = TextView(this).apply {
-            text = "🌐 ${account?.fbName ?: "متصفح فيسبوك"}"
+            text = "🌐 ${account?.name ?: "متصفح فيسبوك"}"
             textSize = 15f
             setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
@@ -161,7 +161,7 @@ class FbBrowserActivity : AppCompatActivity() {
                     if (account != null) {
                         val latestCookies = CookieManager.getInstance().getCookie("https://www.facebook.com")
                         if (!latestCookies.isNullOrBlank() && latestCookies.contains("c_user=")) {
-                            db.upsertAccount(account.fbUid, account.fbName, latestCookies)
+                            db.upsertAccount(account.fbUserId, account.name, latestCookies)
                         }
                     }
                 }
