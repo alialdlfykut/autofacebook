@@ -12,8 +12,8 @@
 
     <application
         android:allowBackup="false"
-        android:icon="@drawable/ic_app_logo"
-        android:roundIcon="@drawable/ic_app_logo"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="اوتو فيسبوك"
         android:supportsRtl="true"
         android:theme="@style/Theme.AutoFacebook">
