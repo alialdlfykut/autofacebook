@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.TextView
@@ -39,12 +40,17 @@ class GroupScraperActivity : AppCompatActivity() {
 
         db = LocalDbHelper.getInstance(this)
         accountId = intent.getLongExtra("account_id", -1L)
-        val acc = db.getAccountById(accountId)
+
+        // إذا لم يُمرّر account_id أو كان غير موجود، نستخدم أول حساب متاح تلقائياً
+        val acc = (if (accountId > 0L) db.getAccountById(accountId) else null)
+            ?: db.getAllAccounts().firstOrNull()
+
         if (acc == null) {
-            Toast.makeText(this, "الحساب غير موجود.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "⚠️ لا توجد حسابات محفوظة في التطبيق. أضف حساباً أولاً.", Toast.LENGTH_LONG).show()
             finish()
             return
         }
+        accountId = acc.id
         accountCategory = acc.name
 
         tvStatus = findViewById(R.id.tvScraperStatus)
@@ -75,9 +81,10 @@ class GroupScraperActivity : AppCompatActivity() {
         cm.setAcceptCookie(true)
         acc.cookies.split(";").forEach { part ->
             val trimmed = part.trim()
-            if (trimmed.isNotEmpty()) {
-                cm.setCookie("https://www.facebook.com", trimmed)
-                cm.setCookie("https://m.facebook.com", trimmed)
+            if (trimmed.contains("=")) {
+                cm.setCookie("https://.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
+                cm.setCookie("https://www.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
+                cm.setCookie("https://m.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
             }
         }
         cm.flush()
@@ -85,20 +92,24 @@ class GroupScraperActivity : AppCompatActivity() {
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            databaseEnabled = true
             useWideViewPort = true
             loadWithOverviewMode = true
             builtInZoomControls = true
             displayZoomControls = false
-            userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            userAgentString =
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         }
+        cm.setAcceptThirdPartyCookies(webView, true)
 
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (finished) return
                 val u = url.orEmpty().lowercase()
-                if (u.contains("login") || u.contains("checkpoint")) {
-                    tvStatus.text = "⚠️ الجلسة منتهية أو تطلب تحققاً أمنياً!"
+                if (u.contains("login.php") || u.contains("/login") || u.contains("checkpoint")) {
+                    tvStatus.text = "⚠️ الجلسة منتهية أو تطلب تحققاً أمنياً! حدّث الحساب من قسم الحسابات."
                     return
                 }
                 if (!autoStarted) {
@@ -130,7 +141,7 @@ class GroupScraperActivity : AppCompatActivity() {
             "category", "posts", "permalink", "members", "events", "files", "media"
         )
         if (slug.lowercase() in bad) return null
-        return slug to "https://m.facebook.com/groups/$slug"
+        return slug to "https://www.facebook.com/groups/$slug/"
     }
 
     private fun runScrollAndExtractStep() {
@@ -192,7 +203,7 @@ class GroupScraperActivity : AppCompatActivity() {
                     if (cleanName.length >= 2 && !seen[slugLower]) {
                         seen[slugLower] = true;
                         out.push({
-                            url: 'https://m.facebook.com/groups/' + slug,
+                            url: 'https://www.facebook.com/groups/' + slug + '/',
                             name: cleanName
                         });
                     }
