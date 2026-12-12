@@ -1,172 +1,258 @@
 package com.autofb.app.features.groups
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.view.Gravity
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.autofb.app.R
+import com.autofb.app.core.storage.FbGroupItem
 import com.autofb.app.core.storage.LocalDbHelper
+import com.autofb.app.core.storage.SessionManager
+import com.autofb.app.ui.splash.SplashActivity
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
-import com.google.android.material.switchmaterial.SwitchMaterial
 
 class GroupsActivity : AppCompatActivity() {
 
     private lateinit var db: LocalDbHelper
-    private lateinit var tvCount: TextView
-    private lateinit var container: LinearLayout
+    private lateinit var llGroupsContainer: LinearLayout
+    private lateinit var tvGroupsCount: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_groups)
 
-        db = LocalDbHelper.getInstance(this)
-        tvCount = findViewById(R.id.tvGroupsCount)
-        container = findViewById(R.id.llGroupsContainer)
-
-        findViewById<MaterialButton>(R.id.btnScrapeFromAcc).setOnClickListener {
-            val accs = db.getAllAccounts()
-            if (accs.isEmpty()) {
-                Toast.makeText(this, "أضف حساب فيسبوك أولاً من قسم إدارة الحسابات.", Toast.LENGTH_LONG).show()
-                return@setOnClickListener
+        try {
+            if (!SessionManager.isVerifiedInMemory) {
+                startActivity(Intent(this, SplashActivity::class.java))
+                finish()
+                return
             }
-            val names = accs.map { it.name }.toTypedArray()
-            AlertDialog.Builder(this)
-                .setTitle("اختر الحساب لسحب كروباته")
-                .setItems(names) { _, which ->
-                    val i = Intent(this, GroupScraperActivity::class.java)
-                    i.putExtra("account_id", accs[which].id)
-                    startActivity(i)
-                }
-                .show()
-        }
 
-        findViewById<MaterialButton>(R.id.btnAddLinksManual).setOnClickListener {
-            val input = EditText(this).apply {
-                hint = "الصق روابط الكروبات هنا (كل رابط بسطر)"
-                minLines = 4
+            setContentView(R.layout.activity_groups)
+            db = LocalDbHelper.getInstance(this)
+            llGroupsContainer = findViewById(R.id.llGroupsContainer)
+            tvGroupsCount = findViewById(R.id.tvGroupsCount)
+
+            findViewById<MaterialButton>(R.id.btnScrapeFromAcc).setOnClickListener {
+                startActivity(Intent(this, GroupScraperActivity::class.java))
             }
-            AlertDialog.Builder(this)
-                .setTitle("إضافة روابط كروبات يدوياً")
-                .setView(input)
-                .setPositiveButton("إضافة") { _, _ ->
-                    val lines = input.text.toString().lines()
-                    var added = 0
-                    for (line in lines) {
-                        val parsed = parseGroupUrl(line) ?: continue
-                        val (slug, cleanUrl) = parsed
-                        db.insertOrUpdateGroup(slug, "كروب ($slug)", cleanUrl, "رابط يدوي")
-                        added++
-                    }
-                    Toast.makeText(this, "تمت إضافة $added كروب.", Toast.LENGTH_SHORT).show()
-                    renderGroups()
-                }
-                .setNegativeButton("إلغاء", null)
-                .show()
+
+            findViewById<MaterialButton>(R.id.btnAddLinksManual).setOnClickListener {
+                showAddLinksDialog()
+            }
+
+            renderGroups()
+        } catch (t: Throwable) {
+            showCrashDetails("خطأ أثناء فتح قسم المجموعات (GroupsActivity)", t)
         }
     }
 
     override fun onResume() {
         super.onResume()
-        renderGroups()
-    }
-
-    private fun parseGroupUrl(raw: String): Pair<String, String>? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return null
-        val regex = Regex("""facebook\.com/groups/([^/?&#\s]+)""", RegexOption.IGNORE_CASE)
-        val match = regex.find(trimmed)
-        val slug = match?.groupValues?.getOrNull(1)?.trim()
-            ?: trimmed.takeIf { !it.contains(" ") && !it.contains("/") && it.length >= 3 }
-            ?: return null
-        val bad = setOf("joins", "feed", "discover", "create", "search", "notifications", "category")
-        if (slug.lowercase() in bad) return null
-        return slug to "https://m.facebook.com/groups/$slug"
+        try {
+            if (!SessionManager.isVerifiedInMemory) {
+                startActivity(Intent(this, SplashActivity::class.java))
+                finish()
+                return
+            }
+            if (!::db.isInitialized) db = LocalDbHelper.getInstance(this)
+            renderGroups()
+        } catch (t: Throwable) {
+            showCrashDetails("خطأ أثناء تحديث قائمة المجموعات", t)
+        }
     }
 
     private fun renderGroups() {
+        llGroupsContainer.removeAllViews()
         val groups = db.getAllGroups()
-        val enabledCnt = groups.count { it.isSelected }
-        tvCount.text = "إجمالي الكروبات: ${groups.size} (المفعّلة للنشر: $enabledCnt)"
+        val selectedCount = groups.count { it.isSelected }
+        tvGroupsCount.text = "المحددة للنشر: $selectedCount من أصل ${groups.size} كروب"
 
-        container.removeAllViews()
         if (groups.isEmpty()) {
-            val empty = TextView(this).apply {
-                text = "لا توجد كروبات محفوظة بعد.\nاستخدم زر (سحب من حساب) أو (إضافة روابط)."
-                gravity = Gravity.CENTER
-                setPadding(0, 60, 0, 0)
+            val emptyTv = TextView(this).apply {
+                text = "لا توجد كروبات محفوظة.\nاسحب الكروبات من حسابك أو أضف روابطها يدوياً."
+                textSize = 15f
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                gravity = Gravity.CENTER
+                setPadding(24, 60, 24, 24)
             }
-            container.addView(empty)
+            llGroupsContainer.addView(emptyTv)
             return
         }
 
-        for (g in groups) {
-            val card = MaterialCardView(this).apply {
-                radius = 32f
-                cardElevation = 2f
-                setCardBackgroundColor(ContextCompat.getColor(context, R.color.card_bg))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = 18 }
+        val actionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 12)
+        }
+        val btnSelectAll = MaterialButton(this).apply {
+            text = "تحديد الكل"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 8
             }
+            setOnClickListener {
+                groups.forEach { db.setGroupSelected(it.id, true) }
+                renderGroups()
+            }
+        }
+        val btnDeselectAll = MaterialButton(this).apply {
+            text = "إلغاء الكل"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                groups.forEach { db.setGroupSelected(it.id, false) }
+                renderGroups()
+            }
+        }
+        actionBar.addView(btnSelectAll)
+        actionBar.addView(btnDeselectAll)
+        llGroupsContainer.addView(actionBar)
 
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(32, 24, 24, 24)
-            }
+        for (grp in groups) {
+            llGroupsContainer.addView(buildGroupCard(grp))
+        }
+    }
 
-            val infoCol = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
+    private fun buildGroupCard(grp: FbGroupItem): MaterialCardView {
+        val card = MaterialCardView(this).apply {
+            radius = 28f
+            cardElevation = 2f
+            setCardBackgroundColor(ContextCompat.getColor(context, R.color.card_bg))
+            strokeColor = ContextCompat.getColor(context, R.color.card_stroke)
+            strokeWidth = 2
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 14 }
+        }
 
-            val tvName = TextView(this).apply {
-                text = g.name
-                textSize = 15f
-                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-                setTypeface(null, android.graphics.Typeface.BOLD)
-            }
-            val tvType = TextView(this).apply {
-                text = if (g.category == "رابط يدوي") "كروب رابط يدوي" else "كروب حساب (${g.category})"
-                textSize = 12f
-                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-            }
-            infoCol.addView(tvName)
-            infoCol.addView(tvType)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(20, 16, 20, 16)
+        }
 
-            val sw = SwitchMaterial(this).apply {
-                isChecked = g.isSelected
-                setOnCheckedChangeListener { _, isChecked ->
-                    db.setGroupSelected(g.id, isChecked)
-                    val newCnt = db.getAllGroups().count { it.isSelected }
-                    tvCount.text = "إجمالي الكروبات: ${groups.size} (المفعّلة للنشر: $newCnt)"
+        val cb = CheckBox(this).apply {
+            isChecked = grp.isSelected
+            setOnCheckedChangeListener { _, checked ->
+                db.setGroupSelected(grp.id, checked)
+                val all = db.getAllGroups()
+                tvGroupsCount.text = "المحددة للنشر: ${all.count { it.isSelected }} من أصل ${all.size} كروب"
+            }
+        }
+
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = 12
+            }
+        }
+
+        val tvName = TextView(this).apply {
+            text = grp.name
+            textSize = 15f
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            setTypeface(null, android.graphics.Typeface.BOLD)
+        }
+
+        val tvUrl = TextView(this).apply {
+            text = grp.url
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+        }
+
+        infoCol.addView(tvName)
+        infoCol.addView(tvUrl)
+
+        val btnDel = MaterialButton(this).apply {
+            text = "حذف"
+            setBackgroundColor(ContextCompat.getColor(context, R.color.danger))
+            setTextColor(ContextCompat.getColor(context, R.color.white))
+            setOnClickListener {
+                db.deleteGroup(grp.id)
+                renderGroups()
+            }
+        }
+
+        row.addView(cb)
+        row.addView(infoCol)
+        row.addView(btnDel)
+        card.addView(row)
+        return card
+    }
+
+    private fun showAddLinksDialog() {
+        val input = EditText(this).apply {
+            hint = "الصق روابط الكروبات هنا (كل رابط في سطر)"
+            minLines = 5
+            gravity = Gravity.TOP
+            setPadding(28, 28, 28, 28)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("➕ إضافة روابط كروبات")
+            .setView(input)
+            .setPositiveButton("حفظ الكروبات") { _, _ ->
+                val lines = input.text.toString().lines().map { it.trim() }.filter { it.isNotEmpty() }
+                var added = 0
+                for (line in lines) {
+                    val gid = extractGroupId(line)
+                    if (gid.isNotEmpty()) {
+                        val cleanUrl = if (line.startsWith("http")) line else "https://m.facebook.com/groups/$gid/"
+                        db.insertOrUpdateGroup(gid, "كروب ($gid)", cleanUrl)
+                        added++
+                    }
                 }
+                Toast.makeText(this, "تمت إضافة $added كروب بنجاح", Toast.LENGTH_SHORT).show()
+                renderGroups()
             }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
 
-            val btnDel = TextView(this).apply {
-                text = "🗑"
-                textSize = 18f
-                setPadding(24, 12, 12, 12)
-                setOnClickListener {
-                    db.deleteGroup(g.id)
-                    renderGroups()
-                }
+    private fun extractGroupId(raw: String): String {
+        val regex = Regex("""groups/([^/?&#]+)""")
+        val m = regex.find(raw)
+        if (m != null) return m.groupValues[1]
+        if (raw.all { it.isDigit() } && raw.length >= 5) return raw
+        return ""
+    }
+
+    private fun showCrashDetails(title: String, throwable: Throwable) {
+        val details = buildString {
+            appendLine(title)
+            appendLine("--------------------")
+            appendLine("${throwable::class.java.name}: ${throwable.message}")
+            throwable.cause?.let { c ->
+                appendLine("Caused by: ${c::class.java.name}: ${c.message}")
             }
+            appendLine()
+            appendLine(throwable.stackTraceToString().take(2500))
+        }
 
-            row.addView(infoCol)
-            row.addView(sw)
-            row.addView(btnDel)
-            card.addView(row)
-            container.addView(card)
+        val scroll = ScrollView(this)
+        val tv = TextView(this).apply {
+            text = details
+            textSize = 12f
+            setPadding(32, 32, 32, 32)
+            setTextIsSelectable(true)
+        }
+        scroll.addView(tv)
+        setContentView(scroll)
+
+        runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("AutoFB_Error", details))
+            Toast.makeText(this, "تم نسخ تفاصيل الخطأ تلقائياً، الصقها وأرسلها لي.", Toast.LENGTH_LONG).show()
         }
     }
 }
