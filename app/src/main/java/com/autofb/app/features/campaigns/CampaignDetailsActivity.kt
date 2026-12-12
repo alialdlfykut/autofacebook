@@ -2,13 +2,18 @@ package com.autofb.app.features.campaigns
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Paint
+import android.graphics.pdf.PdfDocument
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -16,13 +21,18 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.autofb.app.R
 import com.autofb.app.core.service.PublishForegroundService
+import com.autofb.app.core.storage.CampaignItem
 import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.features.accounts.FbBrowserActivity
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 
 class CampaignDetailsActivity : AppCompatActivity() {
 
@@ -37,6 +47,14 @@ class CampaignDetailsActivity : AppCompatActivity() {
             handler.postDelayed(this, 4000L)
         }
     }
+
+    private data class SuccessfulPostExportItem(
+        val groupName: String,
+        val groupUrl: String,
+        val postUrl: String,
+        val statusLabel: String,
+        val accountInfo: String
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,9 +75,10 @@ class CampaignDetailsActivity : AppCompatActivity() {
         }
         root.addView(tvHeader)
 
-        val actionsRow = LinearLayout(this).apply {
+        // الصف الأول من أزرار الإجراءات
+        val actionsRow1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, 16)
+            setPadding(0, 0, 0, 10)
         }
 
         val btnResumeOrRestart = MaterialButton(this).apply {
@@ -88,15 +107,52 @@ class CampaignDetailsActivity : AppCompatActivity() {
             }
         }
 
-        val btnCopyReport = MaterialButton(this).apply {
-            text = "📋 نسخ التقرير"
+        val btnEditCampaign = MaterialButton(
+            this,
+            null,
+            com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "✏️ تعديل المنشورات"
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                val camp = db.getAllCampaigns().find { it.id == campaignId } ?: return@setOnClickListener
+                showEditCampaignTabsDialog(camp)
+            }
+        }
+
+        actionsRow1.addView(btnResumeOrRestart)
+        actionsRow1.addView(btnEditCampaign)
+        root.addView(actionsRow1)
+
+        // الصف الثاني من أزرار الإجراءات: نسخ التقرير + تصدير المنشورات الناجحة
+        val actionsRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 16)
+        }
+
+        val btnCopyReport = MaterialButton(
+            this,
+            null,
+            com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = "📋 نسخ التقرير"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 10
+            }
             setOnClickListener { copyReportToClipboard() }
         }
 
-        actionsRow.addView(btnResumeOrRestart)
-        actionsRow.addView(btnCopyReport)
-        root.addView(actionsRow)
+        val btnExportSuccess = MaterialButton(this).apply {
+            text = "📤 تصدير الناجح"
+            setBackgroundColor(ContextCompat.getColor(context, R.color.success))
+            setTextColor(ContextCompat.getColor(context, R.color.white))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { showExportFormatDialog() }
+        }
+
+        actionsRow2.addView(btnCopyReport)
+        actionsRow2.addView(btnExportSuccess)
+        root.addView(actionsRow2)
 
         listContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -135,6 +191,71 @@ class CampaignDetailsActivity : AppCompatActivity() {
         db.setRowExtraField("campaigns", campaignId, "remaining_tasks", updated)
     }
 
+    private fun extractPostUrlFromMessage(message: String): String {
+        val regex = Regex("""https?://[^\s\n]+""")
+        return regex.find(message)?.value?.trim() ?: ""
+    }
+
+    private fun collectSuccessfulPosts(): List<SuccessfulPostExportItem> {
+        val extra = db.getRowExtraObject("campaigns", campaignId)
+        val savedArr = extra.optJSONArray("success_posts")
+        val groupsByName = db.getAllGroups().associateBy { it.name }
+        val result = mutableListOf<SuccessfulPostExportItem>()
+
+        if (savedArr != null && savedArr.length() > 0) {
+            for (i in 0 until savedArr.length()) {
+                val obj = savedArr.optJSONObject(i) ?: continue
+                val gName = obj.optString("group_name", "كروب")
+                val gUrl = obj.optString("group_url", groupsByName[gName]?.url ?: "")
+                val pUrl = obj.optString("post_url", gUrl).ifBlank { gUrl }
+                val pending = obj.optBoolean("pending_approval", false)
+                val acc = obj.optString("account_name", "")
+                val idn = obj.optString("identity_name", "")
+                result.add(
+                    SuccessfulPostExportItem(
+                        groupName = gName,
+                        groupUrl = normalizeBrowserUrl(gUrl),
+                        postUrl = normalizeBrowserUrl(pUrl),
+                        statusLabel = if (pending) "بانتظار موافقة الأدمن" else "منشور بنجاح",
+                        accountInfo = if (idn.isNotBlank()) "$acc ($idn)" else acc
+                    )
+                )
+            }
+            return result
+        }
+
+        // احتياطي: استخراج من السجل إذا كانت الحملة قديمة
+        val logs = db.getLogsForCampaign(campaignId)
+        for (log in logs.reversed()) {
+            if (log.optString("status") == "success") {
+                val gName = log.optString("group_name", "كروب")
+                val msg = log.optString("message", "")
+                val gUrl = normalizeBrowserUrl(groupsByName[gName]?.url ?: "")
+                val pUrl = normalizeBrowserUrl(extractPostUrlFromMessage(msg).ifBlank { gUrl })
+                val isPending = msg.contains("موافقة")
+                val acc = log.optString("account_name", "")
+                val idn = log.optString("identity_name", "")
+                result.add(
+                    SuccessfulPostExportItem(
+                        groupName = gName,
+                        groupUrl = gUrl,
+                        postUrl = pUrl,
+                        statusLabel = if (isPending) "بانتظار موافقة الأدمن" else "منشور بنجاح",
+                        accountInfo = if (idn.isNotBlank()) "$acc ($idn)" else acc
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    private fun normalizeBrowserUrl(raw: String): String {
+        return raw
+            .replace("mbasic.facebook.com", "www.facebook.com")
+            .replace("m.facebook.com", "www.facebook.com")
+            .trim()
+    }
+
     private fun renderDetails() {
         val camp = db.getAllCampaigns().find { it.id == campaignId }
         if (camp == null) {
@@ -150,9 +271,12 @@ class CampaignDetailsActivity : AppCompatActivity() {
             "الإجمالي: $total | نجح: ${camp.successCount} ✅ | فشل: ${camp.failCount} ❌ | المتبقي: ${remainingArr.length()} ⏳"
 
         val groupsByName = db.getAllGroups().associateBy { it.name }
+        val extra = db.getRowExtraObject("campaigns", campaignId)
+        val successPostsArr = extra.optJSONArray("success_posts") ?: JSONArray()
+
         listContainer.removeAllViews()
 
-        // ==================== القسم 1: الكروبات المتبقية في الطابور (قابلة للحذف) ====================
+        // ==================== القسم 1: الكروبات المتبقية في الطابور ====================
         val tvQueueTitle = TextView(this).apply {
             text = "⏳ الكروبات المتبقية في الطابور (${remainingArr.length()}):"
             textSize = 15f
@@ -266,6 +390,8 @@ class CampaignDetailsActivity : AppCompatActivity() {
             val groupName = log.optString("group_name", "كروب")
             val status = log.optString("status", "")
             val message = log.optString("message", "")
+            val isSuccess = status == "success"
+            val isPendingApproval = isSuccess && message.contains("موافقة")
 
             val card = MaterialCardView(this).apply {
                 radius = 24f
@@ -282,9 +408,10 @@ class CampaignDetailsActivity : AppCompatActivity() {
                 setPadding(24, 20, 24, 20)
             }
 
-            val statusIcon = when (status) {
-                "success" -> "✅ نجح"
-                "failed", "account_stopped", "stopped" -> "❌ فشل/توقف"
+            val statusIcon = when {
+                isPendingApproval -> "⏳ بانتظار موافقة الأدمن"
+                isSuccess -> "✅ نجح النشر"
+                status == "failed" || status == "account_stopped" || status == "stopped" -> "❌ فشل/توقف"
                 else -> "⏳ قيد التنفيذ"
             }
 
@@ -296,38 +423,361 @@ class CampaignDetailsActivity : AppCompatActivity() {
             }
 
             val whoText = if (identityName.isNotBlank()) "الحساب: $accountName ($identityName)\n" else ""
-            val reasonText = "${whoText}التفاصيل: ${message.ifBlank { "بانتظار التنفيذ..." }}"
+            val cleanMsg = message.lines().firstOrNull { !it.startsWith("الرابط:") } ?: message
+            val reasonText = "${whoText}التفاصيل: ${cleanMsg.ifBlank { "بانتظار التنفيذ..." }}"
             val tvNote = TextView(this).apply {
                 text = reasonText
                 textSize = 13f
                 setTextColor(
-                    if (status != "success") ContextCompat.getColor(context, R.color.danger)
+                    if (!isSuccess) ContextCompat.getColor(context, R.color.danger)
                     else ContextCompat.getColor(context, R.color.text_secondary)
                 )
-                setPadding(0, 6, 0, 10)
+                setPadding(0, 6, 0, 12)
             }
 
             box.addView(tvName)
             box.addView(tvNote)
 
+            // البحث عن رابط الكروب ورابط المنشور
             val matchedGroup = groupsByName[groupName]
-            if (matchedGroup != null && matchedGroup.url.isNotBlank()) {
-                val btnOpenGroup = MaterialButton(this).apply {
-                    text = "🔗 فتح المجموعة بالمتصفح"
-                    setOnClickListener {
-                        openInSessionBrowser(
-                            matchedGroup.url
-                                .replace("mbasic.facebook.com", "www.facebook.com")
-                                .replace("m.facebook.com", "www.facebook.com")
-                        )
-                    }
+            var groupUrl = normalizeBrowserUrl(matchedGroup?.url ?: "")
+            var postUrl = normalizeBrowserUrl(extractPostUrlFromMessage(message))
+
+            for (idx in 0 until successPostsArr.length()) {
+                val sp = successPostsArr.optJSONObject(idx) ?: continue
+                if (sp.optString("group_name") == groupName) {
+                    if (groupUrl.isBlank()) groupUrl = normalizeBrowserUrl(sp.optString("group_url", ""))
+                    if (postUrl.isBlank()) postUrl = normalizeBrowserUrl(sp.optString("post_url", ""))
                 }
-                box.addView(btnOpenGroup)
+            }
+            if (postUrl.isBlank() && isSuccess) {
+                postUrl = groupUrl
+            }
+
+            // صف أزرار: (عرض الكروب) + (عرض المنشور للعمليات الناجحة)
+            if (groupUrl.isNotBlank() || (isSuccess && postUrl.isNotBlank())) {
+                val btnRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+
+                if (groupUrl.isNotBlank()) {
+                    val btnViewGroup = MaterialButton(
+                        this,
+                        null,
+                        com.google.android.material.R.attr.materialButtonOutlinedStyle
+                    ).apply {
+                        text = "👥 عرض الكروب"
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            if (isSuccess && postUrl.isNotBlank()) marginEnd = 8
+                        }
+                        setOnClickListener { openInSessionBrowser(groupUrl) }
+                    }
+                    btnRow.addView(btnViewGroup)
+                }
+
+                if (isSuccess && postUrl.isNotBlank()) {
+                    val btnViewPost = MaterialButton(this).apply {
+                        text = "📄 عرض المنشور"
+                        setBackgroundColor(ContextCompat.getColor(context, R.color.success))
+                        setTextColor(ContextCompat.getColor(context, R.color.white))
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        setOnClickListener { openInSessionBrowser(postUrl) }
+                    }
+                    btnRow.addView(btnViewPost)
+                }
+
+                box.addView(btnRow)
             }
 
             card.addView(box)
             listContainer.addView(card)
         }
+    }
+
+    // ==================== نافذة تعديل الحملة بتبويبات لكل المنشورات ====================
+
+    private fun showEditCampaignTabsDialog(camp: CampaignItem) {
+        val extra = db.getRowExtraObject("campaigns", camp.id)
+        val variantsArr = extra.optJSONArray("variants")
+        val postsList = mutableListOf<String>()
+        if (variantsArr != null && variantsArr.length() > 0) {
+            for (i in 0 until variantsArr.length()) {
+                postsList.add(variantsArr.optString(i, ""))
+            }
+        }
+        if (postsList.isEmpty()) {
+            postsList.add(camp.postText)
+        }
+
+        var selectedTabIndex = 0
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 22, 36, 12)
+        }
+
+        val etTitle = EditText(this).apply {
+            hint = "عنوان الحملة"
+            setText(camp.title)
+        }
+
+        val etMins = EditText(this).apply {
+            hint = "الفاصل الزمني (بالدقائق)"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(((camp.intervalSeconds / 60).coerceAtLeast(1)).toString())
+        }
+
+        val tabsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, 12, 0, 8)
+        }
+        val tabsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        tabsScroll.addView(tabsRow)
+
+        val tvActivePostLabel = TextView(this).apply {
+            textSize = 13.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.primary))
+            setPadding(0, 6, 0, 4)
+        }
+
+        val etPostEditor = EditText(this).apply {
+            hint = "اكتب نص المنشور هنا..."
+            minLines = 5
+            gravity = Gravity.TOP
+            setText(postsList[0])
+        }
+
+        fun rebuildTabs() {
+            tabsRow.removeAllViews()
+            tvActivePostLabel.text = "تعديل محتوى: منشور ${selectedTabIndex + 1} من ${postsList.size}"
+            for (idx in postsList.indices) {
+                val isSelected = idx == selectedTabIndex
+                val tabBtn = MaterialButton(
+                    this,
+                    null,
+                    if (isSelected) com.google.android.material.R.attr.materialButtonStyle
+                    else com.google.android.material.R.attr.materialButtonOutlinedStyle
+                ).apply {
+                    text = "منشور ${idx + 1}"
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = 8 }
+                    setOnClickListener {
+                        postsList[selectedTabIndex] = etPostEditor.text.toString()
+                        selectedTabIndex = idx
+                        etPostEditor.setText(postsList[selectedTabIndex])
+                        rebuildTabs()
+                    }
+                }
+                tabsRow.addView(tabBtn)
+            }
+
+            val btnAddTab = MaterialButton(
+                this,
+                null,
+                com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = "+ منشور"
+                setOnClickListener {
+                    postsList[selectedTabIndex] = etPostEditor.text.toString()
+                    postsList.add("")
+                    selectedTabIndex = postsList.lastIndex
+                    etPostEditor.setText("")
+                    rebuildTabs()
+                }
+            }
+            tabsRow.addView(btnAddTab)
+        }
+
+        rebuildTabs()
+
+        container.addView(TextView(this).apply { text = "عنوان الحملة:" })
+        container.addView(etTitle)
+        container.addView(TextView(this).apply {
+            text = "الفاصل الزمني (بالدقائق):"
+            setPadding(0, 10, 0, 0)
+        })
+        container.addView(etMins)
+        container.addView(TextView(this).apply {
+            text = "اختر المنشور المطلوب تعديله:"
+            setPadding(0, 12, 0, 0)
+        })
+        container.addView(tabsScroll)
+        container.addView(tvActivePostLabel)
+        container.addView(etPostEditor)
+
+        val outerScroll = ScrollView(this).apply { addView(container) }
+
+        AlertDialog.Builder(this)
+            .setTitle("✏️ تعديل الحملة والمنشورات")
+            .setView(outerScroll)
+            .setPositiveButton("💾 حفظ التعديلات") { _, _ ->
+                postsList[selectedTabIndex] = etPostEditor.text.toString()
+                val cleanedPosts = postsList.map { it.trim() }.filter { it.isNotEmpty() }
+                val finalPosts = cleanedPosts.ifEmpty { listOf(camp.postText) }
+
+                val newTitle = etTitle.text.toString().trim().ifEmpty { camp.title }
+                val newMins = etMins.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 1
+                val newSec = (newMins * 60).coerceAtLeast(15)
+
+                val updatedVariants = JSONArray()
+                finalPosts.forEach { updatedVariants.put(it) }
+                db.setRowExtraField("campaigns", camp.id, "variants", updatedVariants)
+
+                val cv = ContentValues().apply {
+                    put("title", newTitle)
+                    put("post_text", finalPosts.first())
+                    put("interval_seconds", newSec)
+                }
+                db.writableDatabase.update("campaigns", cv, "id = ?", arrayOf(camp.id.toString()))
+                Toast.makeText(this, "✅ تم حفظ تعديلات جميع المنشورات (${finalPosts.size} منشور)", Toast.LENGTH_SHORT).show()
+                renderDetails()
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    // ==================== تصدير كافة المنشورات الناجحة (Excel CSV / PDF / TXT) ====================
+
+    private fun showExportFormatDialog() {
+        val items = collectSuccessfulPosts()
+        if (items.isEmpty()) {
+            Toast.makeText(this, "⚠️ لا توجد منشورات ناجحة لتصديرها حتى الآن.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val formats = arrayOf(
+            "📊 ملف Excel (CSV منسق)",
+            "📕 ملف PDF",
+            "📝 ملف نصي (TXT)"
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("📤 تصدير المنشورات الناجحة (${items.size})")
+            .setItems(formats) { _, which ->
+                when (which) {
+                    0 -> exportAsExcelCsv(items)
+                    1 -> exportAsPdf(items)
+                    2 -> exportAsTxt(items)
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun exportAsExcelCsv(items: List<SuccessfulPostExportItem>) {
+        runCatching {
+            val exportDir = File(cacheDir, "exports").apply { mkdirs() }
+            val file = File(exportDir, "successful_posts_campaign_${campaignId}.csv")
+            FileOutputStream(file).use { fos ->
+                // UTF-8 BOM لفتح العربية بشكل سليم في Excel
+                fos.write(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))
+                val sb = StringBuilder()
+                sb.appendLine("التسلسل,اسم الكروب,رابط المنشور الناجح,الحالة,الحساب / الصفحة")
+                items.forEachIndexed { index, item ->
+                    val g = item.groupName.replace("\"", "\"\"")
+                    val u = item.postUrl.replace("\"", "\"\"")
+                    val s = item.statusLabel.replace("\"", "\"\"")
+                    val a = item.accountInfo.replace("\"", "\"\"")
+                    sb.appendLine("${index + 1},\"$g\",\"$u\",\"$s\",\"$a\"")
+                }
+                fos.write(sb.toString().toByteArray(Charsets.UTF_8))
+            }
+            shareExportedFile(file, "text/csv", "تصدير المنشورات الناجحة (Excel)")
+        }.onFailure {
+            Toast.makeText(this, "تعذر إنشاء ملف Excel: ${it.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun exportAsTxt(items: List<SuccessfulPostExportItem>) {
+        runCatching {
+            val camp = db.getAllCampaigns().find { it.id == campaignId }
+            val exportDir = File(cacheDir, "exports").apply { mkdirs() }
+            val file = File(exportDir, "successful_posts_campaign_${campaignId}.txt")
+            val sb = StringBuilder()
+            sb.appendLine("تقرير المنشورات الناجحة — ${camp?.title ?: "حملة نشر"}")
+            sb.appendLine("العدد الإجمالي للمنشورات الناجحة: ${items.size}")
+            sb.appendLine("==========================================")
+            items.forEachIndexed { index, item ->
+                sb.appendLine("${index + 1}. الكروب: ${item.groupName}")
+                sb.appendLine("   رابط المنشور: ${item.postUrl}")
+                sb.appendLine("   الحالة: ${item.statusLabel}")
+                if (item.accountInfo.isNotBlank()) sb.appendLine("   الحساب: ${item.accountInfo}")
+                sb.appendLine("------------------------------------------")
+            }
+            file.writeText(sb.toString(), Charsets.UTF_8)
+            shareExportedFile(file, "text/plain", "تصدير المنشورات الناجحة (TXT)")
+        }.onFailure {
+            Toast.makeText(this, "تعذر إنشاء ملف TXT: ${it.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun exportAsPdf(items: List<SuccessfulPostExportItem>) {
+        runCatching {
+            val camp = db.getAllCampaigns().find { it.id == campaignId }
+            val pdf = PdfDocument()
+            val paintTitle = Paint().apply {
+                textSize = 15f
+                isFakeBoldText = true
+            }
+            val paintBody = Paint().apply {
+                textSize = 11f
+            }
+            val paintLink = Paint().apply {
+                textSize = 10f
+                color = android.graphics.Color.BLUE
+            }
+
+            var pageNum = 1
+            var pageInfo = PdfDocument.PageInfo.Builder(595, 842, pageNum).create()
+            var page = pdf.startPage(pageInfo)
+            var canvas = page.canvas
+            var y = 45f
+
+            canvas.drawText("تقرير المنشورات الناجحة: ${camp?.title ?: "حملة نشر"} (${items.size})", 36f, y, paintTitle)
+            y += 28f
+
+            items.forEachIndexed { index, item ->
+                if (y > 780f) {
+                    pdf.finishPage(page)
+                    pageNum++
+                    pageInfo = PdfDocument.PageInfo.Builder(595, 842, pageNum).create()
+                    page = pdf.startPage(pageInfo)
+                    canvas = page.canvas
+                    y = 45f
+                }
+                canvas.drawText("${index + 1}. ${item.groupName}  [${item.statusLabel}]", 36f, y, paintBody)
+                y += 16f
+                canvas.drawText(item.postUrl, 48f, y, paintLink)
+                y += 24f
+            }
+
+            pdf.finishPage(page)
+
+            val exportDir = File(cacheDir, "exports").apply { mkdirs() }
+            val file = File(exportDir, "successful_posts_campaign_${campaignId}.pdf")
+            FileOutputStream(file).use { pdf.writeTo(it) }
+            pdf.close()
+
+            shareExportedFile(file, "application/pdf", "تصدير المنشورات الناجحة (PDF)")
+        }.onFailure {
+            Toast.makeText(this, "تعذر إنشاء ملف PDF: ${it.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun shareExportedFile(file: File, mimeType: String, chooserTitle: String) {
+        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, chooserTitle)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(shareIntent, chooserTitle))
     }
 
     private fun openInSessionBrowser(url: String) {
