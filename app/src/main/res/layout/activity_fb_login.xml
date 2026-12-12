@@ -5,7 +5,7 @@
     android:orientation="vertical">
 
     <TextView
-        android:id="@+id/tvLoginHint"
+        android:id="@+id/tvFbLoginStatus"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:background="@color/primary"
@@ -14,8 +14,16 @@
         android:textColor="@color/white"
         android:textSize="13sp" />
 
+    <ProgressBar
+        android:id="@+id/progressFbLogin"
+        style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent"
+        android:layout_height="4dp"
+        android:indeterminate="true"
+        android:visibility="gone" />
+
     <WebView
-        android:id="@+id/webViewLogin"
+        android:id="@+id/webViewFbLogin"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1" />
