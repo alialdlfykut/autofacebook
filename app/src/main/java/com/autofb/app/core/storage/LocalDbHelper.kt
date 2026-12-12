@@ -48,7 +48,10 @@ data class CampaignItem(
     val totalTarget: Int,
     val extraJson: String,
     val createdAt: Long
-)
+) {
+    val successCount: Int get() = sentCount
+    val failCount: Int get() = failedCount
+}
 
 data class CampaignLogItem(
     val id: Long,
@@ -60,7 +63,7 @@ data class CampaignLogItem(
     val timestamp: Long
 )
 
-class LocalDbHelper private constructor(context: Context) :
+class LocalDbHelper(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
 
     companion object {
@@ -219,6 +222,44 @@ class LocalDbHelper private constructor(context: Context) :
         ensureColumn(db, "campaign_logs", "timestamp", "INTEGER DEFAULT 0")
     }
 
+    // ==================== Extra JSON Helpers ====================
+
+    fun getRowExtraObject(table: String, rowId: Long): JSONObject {
+        val safeTable = table.filter { it.isLetterOrDigit() || it == '_' }
+        if (safeTable.isEmpty()) return JSONObject()
+        return runCatching {
+            val cols = getExistingColumns(readableDatabase, safeTable)
+            if (!cols.contains("extra_json")) return@runCatching JSONObject()
+            readableDatabase.rawQuery(
+                "SELECT extra_json FROM $safeTable WHERE id = ? LIMIT 1",
+                arrayOf(rowId.toString())
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    val raw = c.getString(0) ?: "{}"
+                    return@runCatching JSONObject(raw)
+                }
+            }
+            JSONObject()
+        }.getOrDefault(JSONObject())
+    }
+
+    fun setRowExtraField(table: String, rowId: Long, key: String, value: Any?) {
+        val safeTable = table.filter { it.isLetterOrDigit() || it == '_' }
+        if (safeTable.isEmpty()) return
+        runCatching {
+            val db = writableDatabase
+            ensureColumn(db, safeTable, "extra_json", "TEXT DEFAULT '{}'")
+            val obj = getRowExtraObject(safeTable, rowId)
+            if (value == null) {
+                obj.remove(key)
+            } else {
+                obj.put(key, value)
+            }
+            val cv = ContentValues().apply { put("extra_json", obj.toString()) }
+            db.update(safeTable, cv, "id = ?", arrayOf(rowId.toString()))
+        }
+    }
+
     // ==================== Accounts & Pages ====================
 
     fun upsertAccount(
@@ -300,6 +341,10 @@ class LocalDbHelper private constructor(context: Context) :
         }
     }
 
+    fun replaceAccountPages(accountDbId: Long, pages: List<Pair<String, String>>) {
+        syncAccountPages(accountDbId, pages)
+    }
+
     fun setAccountPublishPersonal(accountId: Long, enabled: Boolean) {
         val cv = ContentValues().apply { put("publish_personal", if (enabled) 1 else 0) }
         writableDatabase.update("accounts", cv, "id = ?", arrayOf(accountId.toString()))
@@ -337,6 +382,10 @@ class LocalDbHelper private constructor(context: Context) :
             if (c.moveToFirst()) return c.getLong(0)
         }
         return -1L
+    }
+
+    fun getAccountByFbId(fbUserId: String): FbAccountItem? {
+        return getAllAccounts().firstOrNull { it.fbUserId == fbUserId }
     }
 
     fun getAccountsCount(): Int {
@@ -529,6 +578,20 @@ class LocalDbHelper private constructor(context: Context) :
         writableDatabase.update("campaigns", cv, "id = ?", arrayOf(campaignId.toString()))
     }
 
+    fun updateCampaignProgress(
+        campaignId: Long,
+        status: String,
+        successCount: Int,
+        failCount: Int
+    ) {
+        val cv = ContentValues().apply {
+            put("status", status)
+            put("sent_count", successCount)
+            put("failed_count", failCount)
+        }
+        writableDatabase.update("campaigns", cv, "id = ?", arrayOf(campaignId.toString()))
+    }
+
     fun updateCampaignDetails(
         campaignId: Long,
         title: String,
@@ -581,6 +644,16 @@ class LocalDbHelper private constructor(context: Context) :
             put("timestamp", System.currentTimeMillis())
         }
         writableDatabase.insert("campaign_logs", null, cv)
+    }
+
+    fun addPublishLog(
+        campaignId: Long,
+        accountName: String,
+        groupName: String,
+        status: String,
+        message: String
+    ) {
+        insertCampaignLog(campaignId, accountName, groupName, status, message)
     }
 
     fun getLogsForCampaign(campaignId: Long): List<CampaignLogItem> {
