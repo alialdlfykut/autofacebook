@@ -4,12 +4,16 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.autofb.app.R
 import com.autofb.app.core.api.ApiClient
+import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.core.storage.SessionManager
 import com.autofb.app.ui.dashboard.DashboardActivity
 import com.google.android.material.button.MaterialButton
@@ -22,16 +26,42 @@ class ActivationActivity : AppCompatActivity() {
         setContentView(R.layout.activity_activation)
 
         val session = SessionManager(this)
+        val db = LocalDbHelper.getInstance(this)
         val etCode = findViewById<TextInputEditText>(R.id.etCode)
         val tvError = findViewById<TextView>(R.id.tvError)
         val btnActivate = findViewById<MaterialButton>(R.id.btnActivate)
         val btnContact = findViewById<MaterialButton>(R.id.btnContactAdmin)
+
+        if (session.getCode().isNotEmpty()) {
+            etCode.setText(session.getCode())
+        }
 
         intent.getStringExtra("error_msg")?.let {
             if (it.isNotEmpty()) {
                 tvError.text = it
                 tvError.visibility = View.VISIBLE
             }
+        }
+
+        // إضافة زر عرض الباقات والأسعار الديناميكية من السيرفر أسفل زر التواصل
+        (btnContact.parent as? LinearLayout)?.let { parent ->
+            val btnPlans = MaterialButton(
+                this,
+                null,
+                com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = "💎 عرض الباقات والأسعار المتاحة"
+                setTextColor(ContextCompat.getColor(context, R.color.primary))
+                cornerRadius = 28
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = 16 }
+                setOnClickListener {
+                    showDynamicPlansDialog(session)
+                }
+            }
+            parent.addView(btnPlans)
         }
 
         btnActivate.setOnClickListener {
@@ -43,20 +73,20 @@ class ActivationActivity : AppCompatActivity() {
             }
 
             btnActivate.isEnabled = false
-            btnActivate.text = "جاري التفعيل..."
+            btnActivate.text = "جاري التحقق والتفعيل..."
             tvError.visibility = View.GONE
 
             lifecycleScope.launch {
-                val res = ApiClient.activateCode(code, session.getDeviceId(), session.getDeviceModel())
+                val localFbIds = db.getAllAccounts().map { it.fbUserId }
+                val res = ApiClient.activateCode(
+                    code = code,
+                    deviceId = session.getDeviceId(),
+                    deviceModel = session.getDeviceModel(),
+                    localFbIds = localFbIds
+                )
                 if (res.optBoolean("ok", false)) {
-                    session.saveSession(
-                        code = res.optString("code", code),
-                        customerName = res.optString("customer_name", "مشترك"),
-                        maxAccounts = res.optInt("max_accounts", 1),
-                        expiresAt = res.optString("expires_at", ""),
-                        permissionsJson = res.optJSONObject("permissions")?.toString() ?: "{}"
-                    )
-                    Toast.makeText(this@ActivationActivity, "تم التفعيل بنجاح!", Toast.LENGTH_SHORT).show()
+                    session.applyServerPayload(code, res)
+                    Toast.makeText(this@ActivationActivity, "✅ تم التفعيل بنجاح!", Toast.LENGTH_SHORT).show()
                     startActivity(Intent(this@ActivationActivity, DashboardActivity::class.java))
                     finish()
                 } else {
@@ -69,13 +99,48 @@ class ActivationActivity : AppCompatActivity() {
         }
 
         btnContact.setOnClickListener {
-            val contact = session.getAdminContact().trim()
-            if (contact.isEmpty()) {
-                Toast.makeText(this, "لم يتم تعيين حساب تواصل للإدارة بعد.", Toast.LENGTH_SHORT).show()
-            } else {
-                val url = if (contact.startsWith("http")) contact else "https://t.me/${contact.removePrefix("@")}"
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            openAdminContact(session)
+        }
+    }
+
+    private fun showDynamicPlansDialog(session: SessionManager) {
+        val plans = session.getDynamicPlans()
+        val sb = StringBuilder()
+
+        if (plans.length() == 0) {
+            sb.append("🔹 باقة Pro:\n")
+            sb.append("   • 2 حسابات شخصية فقط + 2 رصيد تبديل (الصفحات مقفولة).\n\n")
+            sb.append("🔹 باقة Max — السعر: 20,000 د.ع:\n")
+            sb.append("   • 4 حسابات + 4 رصيد تبديل + فتح النشر بالصفحات.\n\n")
+            sb.append("ℹ️ كل حساب إضافي يمنح معه تلقائياً +1 رصيد تبديل.")
+        } else {
+            for (i in 0 until plans.length()) {
+                val p = plans.getJSONObject(i)
+                val name = p.optString("name", "")
+                val price = p.optString("price", "")
+                val acc = p.optInt("max_accounts", 2)
+                val swaps = p.optInt("swaps", 2)
+                val pages = if (p.optBoolean("page_posting", false)) "مفعّلة ✅" else "مقفولة ❌"
+                sb.append("🔹 باقة $name — السعر: $price\n")
+                sb.append("   • الحسابات: $acc | التبديل: $swaps | الصفحات: $pages\n\n")
             }
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("💎 الباقات والأسعار المتاحة")
+            .setMessage(sb.toString().trim())
+            .setPositiveButton("تواصل للاشتراك") { _, _ -> openAdminContact(session) }
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun openAdminContact(session: SessionManager) {
+        val contact = session.getAdminContact().trim()
+        if (contact.isEmpty()) {
+            Toast.makeText(this, "لم يتم تعيين حساب تواصل للإدارة بعد.", Toast.LENGTH_SHORT).show()
+        } else {
+            val url = if (contact.startsWith("http")) contact else "https://t.me/${contact.removePrefix("@")}"
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         }
     }
 }
