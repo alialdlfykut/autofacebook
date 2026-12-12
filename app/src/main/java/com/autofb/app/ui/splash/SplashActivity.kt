@@ -14,6 +14,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.autofb.app.R
 import com.autofb.app.core.api.ApiClient
+import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.core.storage.SessionManager
 import com.autofb.app.ui.activation.ActivationActivity
 import com.autofb.app.ui.dashboard.DashboardActivity
@@ -33,6 +34,10 @@ class SplashActivity : AppCompatActivity() {
 
         try {
             val session = SessionManager(this)
+            val db = LocalDbHelper.getInstance(this)
+            // تصفير التحقق في الذاكرة عند كل تشغيل لإجبار الفحص اللحظي مع السيرفر
+            session.clearInMemoryVerification()
+
             val tvStatus = findViewById<TextView?>(R.id.tvSplashStatus)
 
             lifecycleScope.launch {
@@ -41,6 +46,11 @@ class SplashActivity : AppCompatActivity() {
                     if (cfg.optBoolean("ok", false)) {
                         val contact = cfg.optString("admin_contact", "")
                         if (contact.isNotEmpty()) session.saveAdminContact(contact)
+
+                        val plansArr = cfg.optJSONArray("plans")
+                        if (plansArr != null) {
+                            session.saveDynamicPlansJson(plansArr.toString())
+                        }
 
                         val minVer = cfg.optString("min_version", "1.0.0")
                         val dlUrl = cfg.optString("download_url", "")
@@ -56,21 +66,21 @@ class SplashActivity : AppCompatActivity() {
                         return@launch
                     }
 
-                    tvStatus?.text = "جاري تأكيد صلاحية الجهاز..."
-                    val res = ApiClient.verifySession(savedCode, session.getDeviceId())
+                    tvStatus?.text = "جاري تأكيد الترخيص من السيرفر..."
+                    val localFbIds = db.getAllAccounts().map { it.fbUserId }
+                    val res = ApiClient.verifySession(savedCode, session.getDeviceId(), localFbIds)
+
                     if (res.optBoolean("ok", false)) {
-                        session.saveSession(
-                            code = savedCode,
-                            customerName = res.optString("customer_name", session.getCustomerName()),
-                            maxAccounts = res.optInt("max_accounts", session.getMaxAccounts()),
-                            expiresAt = res.optString("expires_at", session.getExpiresAt()),
-                            permissionsJson = res.optJSONObject("permissions")?.toString() ?: "{}"
-                        )
+                        session.applyServerPayload(savedCode, res)
                         startActivity(Intent(this@SplashActivity, DashboardActivity::class.java))
                         finish()
                     } else {
-                        val reason = res.optString("error", "انتهت الجلسة، يرجى إعادة التفعيل.")
-                        session.clearSession()
+                        val reason = res.optString("error", "تعذر التحقق من الترخيص، يرجى إعادة التفعيل.")
+                        if (!res.optBoolean("network_error", false)) {
+                            session.clearSession()
+                        } else {
+                            session.clearInMemoryVerification()
+                        }
                         goToActivation(reason)
                     }
                 } catch (t: Throwable) {
