@@ -106,11 +106,10 @@ class LocalDbHelper(context: Context) :
             """
             CREATE TABLE IF NOT EXISTS account_pages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                account_db_id INTEGER,
-                page_id TEXT,
-                page_name TEXT,
-                is_enabled INTEGER DEFAULT 1,
-                UNIQUE(account_db_id, page_id)
+                account_db_id INTEGER DEFAULT 0,
+                page_id TEXT DEFAULT '',
+                page_name TEXT DEFAULT '',
+                is_enabled INTEGER DEFAULT 1
             )
             """.trimIndent()
         )
@@ -191,6 +190,18 @@ class LocalDbHelper(context: Context) :
         ensureColumn(db, "accounts", "error_reason", "TEXT DEFAULT ''")
         ensureColumn(db, "accounts", "publish_personal", "INTEGER DEFAULT 1")
         ensureColumn(db, "accounts", "created_at", "INTEGER DEFAULT 0")
+
+        // مزامنة جدول account_pages وربطه بالعمود القديم account_id إن وُجد
+        val pageColsBefore = getExistingColumns(db, "account_pages")
+        ensureColumn(db, "account_pages", "account_db_id", "INTEGER DEFAULT 0")
+        ensureColumn(db, "account_pages", "page_id", "TEXT DEFAULT ''")
+        ensureColumn(db, "account_pages", "page_name", "TEXT DEFAULT ''")
+        ensureColumn(db, "account_pages", "is_enabled", "INTEGER DEFAULT 1")
+        if (pageColsBefore.contains("account_id")) {
+            runCatching {
+                db.execSQL("UPDATE account_pages SET account_db_id = account_id WHERE account_db_id IS NULL OR account_db_id = 0")
+            }
+        }
 
         ensureColumn(db, "groups", "category", "TEXT DEFAULT 'عام'")
         ensureColumn(db, "groups", "is_selected", "INTEGER DEFAULT 1")
@@ -310,13 +321,14 @@ class LocalDbHelper(context: Context) :
 
     fun syncAccountPages(accountDbId: Long, pages: List<Pair<String, String>>) {
         val db = writableDatabase
+        val pageCols = getExistingColumns(db, "account_pages")
         val existingStates = mutableMapOf<String, Int>()
         db.rawQuery(
             "SELECT page_id, is_enabled FROM account_pages WHERE account_db_id = ?",
             arrayOf(accountDbId.toString())
         ).use { c ->
             while (c.moveToNext()) {
-                existingStates[c.getString(0)] = c.getInt(1)
+                existingStates[c.getString(0) ?: ""] = c.getInt(1)
             }
         }
 
@@ -325,11 +337,12 @@ class LocalDbHelper(context: Context) :
             val enabled = existingStates[pid] ?: 1
             val cv = ContentValues().apply {
                 put("account_db_id", accountDbId)
+                if (pageCols.contains("account_id")) put("account_id", accountDbId)
                 put("page_id", pid)
                 put("page_name", pname)
                 put("is_enabled", enabled)
             }
-            db.insertWithOnConflict("account_pages", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            db.insert("account_pages", null, cv)
         }
     }
 
@@ -389,6 +402,7 @@ class LocalDbHelper(context: Context) :
 
     fun getPagesForAccount(accountDbId: Long): List<FbPageItem> {
         val list = mutableListOf<FbPageItem>()
+        migrateAllTables(writableDatabase)
         readableDatabase.rawQuery(
             "SELECT id, account_db_id, page_id, page_name, is_enabled FROM account_pages WHERE account_db_id = ? ORDER BY id ASC",
             arrayOf(accountDbId.toString())
