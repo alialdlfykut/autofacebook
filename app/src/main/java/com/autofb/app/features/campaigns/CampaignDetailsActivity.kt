@@ -38,7 +38,7 @@ class CampaignDetailsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        db = LocalDbHelper(this)
+        db = LocalDbHelper.getInstance(this)
         campaignId = intent.getLongExtra("campaign_id", -1L)
 
         val root = LinearLayout(this).apply {
@@ -61,16 +61,20 @@ class CampaignDetailsActivity : AppCompatActivity() {
         }
 
         val btnRetryFailed = MaterialButton(this).apply {
-            text = "🔄 إعادة الفاشلة"
+            text = "🔄 إعادة تشغيل الحملة"
             setOnClickListener {
-                val count = db.retryFailedTasks(campaignId)
-                if (count > 0) {
-                    val svc = Intent(this@CampaignDetailsActivity, PublishForegroundService::class.java)
+                val camp = db.getAllCampaigns().find { it.id == campaignId }
+                if (camp != null) {
+                    db.updateCampaignProgress(camp.id, "running", camp.successCount, 0)
+                    val svc = Intent(this@CampaignDetailsActivity, PublishForegroundService::class.java).apply {
+                        action = PublishForegroundService.ACTION_START
+                        putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, camp.id)
+                        putExtra(PublishForegroundService.EXTRA_POST_TEXT, camp.postText)
+                        putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, camp.intervalSeconds)
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svc) else startService(svc)
-                    Toast.makeText(context, "🔄 تمت إعادة جدولة $count مهمة فاشلة.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "🔄 تمت إعادة تشغيل الحملة.", Toast.LENGTH_SHORT).show()
                     renderDetails()
-                } else {
-                    Toast.makeText(context, "لا توجد مهام فاشلة لإعادتها.", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -109,26 +113,34 @@ class CampaignDetailsActivity : AppCompatActivity() {
     }
 
     private fun renderDetails() {
-        val camp = db.getCampaignById(campaignId)
+        val camp = db.getAllCampaigns().find { it.id == campaignId }
         if (camp == null) {
             finish()
             return
         }
-        tvHeader.text = "📋 ${camp.name}\nالإجمالي: ${camp.totalTasks} | نجح: ${camp.successCount} ✅ | فشل: ${camp.failedCount} ❌"
+        val logs = db.getLogsForCampaign(campaignId)
+        val total = maxOf(camp.successCount + camp.failCount, logs.size)
+        tvHeader.text = "📋 ${camp.title}\nالإجمالي: $total | نجح: ${camp.successCount} ✅ | فشل: ${camp.failCount} ❌"
 
-        val tasks = db.getTasksForCampaign(campaignId)
+        val groupsByName = db.getAllGroups().associateBy { it.name }
         listContainer.removeAllViews()
 
-        if (tasks.isEmpty()) {
+        if (logs.isEmpty()) {
             listContainer.addView(TextView(this).apply {
-                text = "لا توجد تفاصيل مهام."
+                text = "لا توجد تفاصيل سجلات بعد."
                 gravity = Gravity.CENTER
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             })
             return
         }
 
-        for (t in tasks) {
+        for (log in logs) {
+            val accountName = log.optString("account_name", "")
+            val identityName = log.optString("identity_name", "")
+            val groupName = log.optString("group_name", "كروب")
+            val status = log.optString("status", "")
+            val message = log.optString("message", "")
+
             val card = MaterialCardView(this).apply {
                 radius = 28f
                 cardElevation = 2f
@@ -144,59 +156,53 @@ class CampaignDetailsActivity : AppCompatActivity() {
                 setPadding(30, 24, 30, 24)
             }
 
-            val statusIcon = when (t.status) {
+            val statusIcon = when (status) {
                 "success" -> "✅ نجح"
-                "failed" -> "❌ فشل"
-                else -> "⏳ قيد الانتظار"
+                "failed", "account_stopped", "stopped" -> "❌ فشل/توقف"
+                else -> "⏳ قيد التنفيذ"
             }
 
             val tvName = TextView(this).apply {
-                text = "${t.groupName}  [$statusIcon]"
+                text = "$groupName  [$statusIcon]"
                 textSize = 15f
                 setTypeface(null, android.graphics.Typeface.BOLD)
                 setTextColor(ContextCompat.getColor(context, R.color.text_primary))
             }
 
-            val reasonText = if (t.note.isNotBlank()) "السبب/الحالة: ${t.note}" else "بانتظار التنفيذ..."
+            val whoText = if (identityName.isNotBlank()) "الحساب: $accountName ($identityName)\n" else ""
+            val reasonText = "${whoText}الحالة: ${message.ifBlank { "بانتظار التنفيذ..." }}"
             val tvNote = TextView(this).apply {
                 text = reasonText
                 textSize = 13f
                 setTextColor(
-                    if (t.status == "failed") ContextCompat.getColor(context, R.color.danger)
+                    if (status != "success") ContextCompat.getColor(context, R.color.danger)
                     else ContextCompat.getColor(context, R.color.text_secondary)
                 )
                 setPadding(0, 8, 0, 12)
             }
 
-            val btnsRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-
-            val btnOpenGroup = MaterialButton(this).apply {
-                text = "🔗 رابط المجموعة"
-                setOnClickListener {
-                    openInSessionBrowser(t.groupUrl.replace("m.facebook.com", "www.facebook.com"))
-                }
-            }
-            btnsRow.addView(btnOpenGroup)
-
-            if (t.status == "success" && t.postUrl.isNotBlank()) {
-                val btnOpenPost = MaterialButton(this).apply {
-                    text = "📄 رابط المنشور"
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginStart = 12 }
-                    setOnClickListener {
-                        openInSessionBrowser(t.postUrl)
-                    }
-                }
-                btnsRow.addView(btnOpenPost)
-            }
-
             box.addView(tvName)
             box.addView(tvNote)
-            box.addView(btnsRow)
+
+            val matchedGroup = groupsByName[groupName]
+            if (matchedGroup != null && matchedGroup.url.isNotBlank()) {
+                val btnsRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                val btnOpenGroup = MaterialButton(this).apply {
+                    text = "🔗 رابط المجموعة"
+                    setOnClickListener {
+                        openInSessionBrowser(
+                            matchedGroup.url
+                                .replace("mbasic.facebook.com", "www.facebook.com")
+                                .replace("m.facebook.com", "www.facebook.com")
+                        )
+                    }
+                }
+                btnsRow.addView(btnOpenGroup)
+                box.addView(btnsRow)
+            }
+
             card.addView(box)
             listContainer.addView(card)
         }
@@ -210,15 +216,21 @@ class CampaignDetailsActivity : AppCompatActivity() {
     }
 
     private fun copyReportToClipboard() {
-        val camp = db.getCampaignById(campaignId) ?: return
-        val tasks = db.getTasksForCampaign(campaignId)
+        val camp = db.getAllCampaigns().find { it.id == campaignId } ?: return
+        val logs = db.getLogsForCampaign(campaignId)
+        val total = maxOf(camp.successCount + camp.failCount, logs.size)
         val sb = StringBuilder()
-        sb.append("تقرير الحملة: ${camp.name}\n")
-        sb.append("الإجمالي: ${camp.totalTasks} | نجح: ${camp.successCount} | فشل: ${camp.failedCount}\n\n")
-        for (t in tasks) {
-            sb.append("• ${t.groupName} [${t.status}]\n  رابط المجموعة: ${t.groupUrl}\n")
-            if (t.postUrl.isNotBlank()) sb.append("  رابط المنشور: ${t.postUrl}\n")
-            sb.append("  الملاحظة: ${t.note}\n")
+        sb.append("تقرير الحملة: ${camp.title}\n")
+        sb.append("الإجمالي: $total | نجح: ${camp.successCount} | فشل: ${camp.failCount}\n\n")
+        for (log in logs) {
+            val acc = log.optString("account_name", "")
+            val idn = log.optString("identity_name", "")
+            val grp = log.optString("group_name", "")
+            val st = log.optString("status", "")
+            val msg = log.optString("message", "")
+            sb.append("• $grp [$st]\n")
+            if (acc.isNotBlank()) sb.append("  الحساب: $acc ($idn)\n")
+            sb.append("  التفاصيل: $msg\n")
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("Campaign Report", sb.toString()))
