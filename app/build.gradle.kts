@@ -20,9 +20,9 @@ android {
     signingConfigs {
         create("permanent") {
             storeFile = file("autofb.jks")
-            storePassword = "autofb123456"
+            storePassword = System.getenv("KEYSTORE_PASSWORD") ?: ""
             keyAlias = "autofb"
-            keyPassword = "autofb123456"
+            keyPassword = System.getenv("KEY_PASSWORD") ?: ""
         }
     }
 
@@ -31,6 +31,7 @@ android {
             signingConfig = signingConfigs.getByName("permanent")
         }
         release {
+            isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
