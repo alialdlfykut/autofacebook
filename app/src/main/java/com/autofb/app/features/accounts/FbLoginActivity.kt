@@ -30,10 +30,11 @@ import org.json.JSONObject
 class FbLoginActivity : AppCompatActivity() {
 
     companion object {
-        const val EXTRA_MODE = "mode" // "login" | "cookies_verify" | "refresh_pages"
+        const val EXTRA_MODE = "mode" // "login" | "cookies_verify" | "refresh_pages" | "refresh_account"
         const val EXTRA_RAW_COOKIES = "raw_cookies"
         const val EXTRA_ACCOUNT_ID = "account_id"
         const val EXTRA_NOTE = "account_note"
+        const val RESULT_SESSION_EXPIRED = 1002
 
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -41,7 +42,7 @@ class FbLoginActivity : AppCompatActivity() {
         fun isInvalidAccountTitle(raw: String): Boolean {
             val s = raw.trim().lowercase()
             if (s.length < 2) return true
-            val blocked = listOf(
+            val blockedExact = listOf(
                 "إدارة الملف الشخصي",
                 "ادارة الملف الشخصي",
                 "الملف الشخصي",
@@ -52,9 +53,34 @@ class FbLoginActivity : AppCompatActivity() {
                 "غير مدعوم",
                 "unsupported",
                 "log in",
-                "تسجيل الدخول"
+                "تسجيل الدخول",
+                "مشاركة فكرة",
+                "مشاركة فكرة...",
+                "مشاركة فكرة…",
+                "share a thought",
+                "share a thought...",
+                "اكتب شيئاً",
+                "اكتب شيئا",
+                "بم تفكر",
+                "what's on your mind",
+                "الإشعارات",
+                "notifications",
+                "القائمة",
+                "menu"
             )
-            return blocked.any { s == it || s.contains("إدارة الملف الشخصي") || s.contains("ادارة الملف الشخصي") || s.contains("manage profile") }
+            if (blockedExact.any { s == it }) return true
+            val blockedSubstrings = listOf(
+                "إدارة الملف الشخصي",
+                "ادارة الملف الشخصي",
+                "manage profile",
+                "مشاركة فكرة",
+                "share a thought",
+                "اكتب شيئ",
+                "بم تفكر",
+                "غير مدعوم",
+                "unsupported"
+            )
+            return blockedSubstrings.any { s.contains(it) }
         }
     }
 
@@ -95,13 +121,17 @@ class FbLoginActivity : AppCompatActivity() {
         setupWebView()
         clearBrowserCookies {
             when (mode) {
-                "cookies_verify", "refresh_pages" -> {
+                "cookies_verify", "refresh_pages", "refresh_account" -> {
                     val normalized = normalizeCookiesString(incomingCookies)
                     val uid = extractCookieValue(normalized, "c_user")
                     val xs = extractCookieValue(normalized, "xs")
                     if (uid.isEmpty() || xs.isEmpty()) {
-                        Toast.makeText(this, "الكوكيز غير صالحة (يجب أن تحتوي c_user و xs)", Toast.LENGTH_LONG).show()
-                        finishWithCleanup(Activity.RESULT_CANCELED)
+                        if (mode == "refresh_account") {
+                            finishWithCleanup(RESULT_SESSION_EXPIRED)
+                        } else {
+                            Toast.makeText(this, "الكوكيز غير صالحة (يجب أن تحتوي c_user و xs)", Toast.LENGTH_LONG).show()
+                            finishWithCleanup(Activity.RESULT_CANCELED)
+                        }
                         return@clearBrowserCookies
                     }
                     capturedUserId = uid
@@ -166,9 +196,20 @@ class FbLoginActivity : AppCompatActivity() {
 
                 if (stage == "profile") {
                     if (currentUrl.contains("login.php") || currentUrl.contains("/login") || currentUrl.contains("checkpoint")) {
-                        Toast.makeText(this@FbLoginActivity, "الجلسة منتهية أو مقيدة، يرجى تحديث الحساب", Toast.LENGTH_LONG).show()
-                        finishWithCleanup(Activity.RESULT_CANCELED)
+                        if (mode == "refresh_account") {
+                            if (targetAccountId > 0L) {
+                                db.markAccountNeedsUpdate(targetAccountId, "انتهت صلاحية الجلسة، يرجى إعادة تسجيل الدخول")
+                            }
+                            Toast.makeText(this@FbLoginActivity, "⚠️ الجلسة منتهية، يرجى إعادة تسجيل الدخول للحساب", Toast.LENGTH_LONG).show()
+                            finishWithCleanup(RESULT_SESSION_EXPIRED)
+                        } else {
+                            Toast.makeText(this@FbLoginActivity, "الجلسة منتهية أو مقيدة، يرجى تحديث الحساب", Toast.LENGTH_LONG).show()
+                            finishWithCleanup(Activity.RESULT_CANCELED)
+                        }
                         return
+                    }
+                    if (rawCookie.contains("c_user=") && rawCookie.contains("xs=")) {
+                        capturedCookies = rawCookie
                     }
                     mainHandler.postDelayed({
                         webView.evaluateJavascript(
@@ -181,10 +222,21 @@ class FbLoginActivity : AppCompatActivity() {
                                     var badList = [
                                         'إدارة الملف الشخصي', 'ادارة الملف الشخصي', 'الملف الشخصي',
                                         'manage profile', 'profile', 'facebook', 'فيسبوك',
-                                        'غير مدعوم', 'unsupported', 'الإشعارات', 'notifications', 'القائمة', 'menu'
+                                        'غير مدعوم', 'unsupported', 'الإشعارات', 'notifications',
+                                        'القائمة', 'menu', 'مشاركة فكرة', 'مشاركة فكرة...',
+                                        'share a thought', 'share a thought...', 'اكتب شيئاً',
+                                        'اكتب شيئا', 'بم تفكر', 'what\'s on your mind',
+                                        'المنشورات', 'posts', 'حول', 'about', 'الأصدقاء', 'friends',
+                                        'الصور', 'photos', 'مقاطع الفيديو', 'videos'
                                     ];
                                     for (var k = 0; k < badList.length; k++) {
-                                        if (low === badList[k] || low.indexOf('إدارة الملف الشخصي') !== -1 || low.indexOf('manage profile') !== -1) {
+                                        if (low === badList[k] ||
+                                            low.indexOf('إدارة الملف الشخصي') !== -1 ||
+                                            low.indexOf('manage profile') !== -1 ||
+                                            low.indexOf('مشاركة فكرة') !== -1 ||
+                                            low.indexOf('share a thought') !== -1 ||
+                                            low.indexOf('اكتب شيئ') !== -1 ||
+                                            low.indexOf('بم تفكر') !== -1) {
                                             return true;
                                         }
                                     }
@@ -203,9 +255,9 @@ class FbLoginActivity : AppCompatActivity() {
                                     best = t;
                                 }
 
-                                // 2. فحص جميع وسوم h1 وتجاهل القائمة الجانبية "إدارة الملف الشخصي"
+                                // 2. فحص وسوم h1 الرئيسية في البروفايل فقط
                                 if (!best) {
-                                    var hs = Array.from(document.querySelectorAll('h1, [role="main"] h1, [role="main"] span[dir="auto"]'));
+                                    var hs = Array.from(document.querySelectorAll('[role="main"] h1, h1'));
                                     for (var i = 0; i < hs.length; i++) {
                                         var txt = (hs[i].innerText || '').trim();
                                         if (!isBad(txt)) {
@@ -215,15 +267,16 @@ class FbLoginActivity : AppCompatActivity() {
                                     }
                                 }
 
-                                // 3. فحص بيانات JSON المضمنة لاسم المستخدم الحالي
+                                // 3. فحص بيانات JSON المضمنة لاسم صاحب الحساب الحالي (CurrentUserInitialData)
                                 if (!best) {
                                     var html = document.documentElement ? document.documentElement.innerHTML : '';
-                                    var m = html.match(/"NAME"\s*:\s*"([^"\\]+)"/);
-                                    if (m && m[1] && !isBad(m[1])) {
-                                        try {
-                                            best = JSON.parse('"' + m[1] + '"');
-                                        } catch (e) {
-                                            best = m[1];
+                                    var m = html.match(/"CurrentUserInitialData"[\s\S]{0,600}?"NAME"\s*:\s*"([^"\\]+)"/) ||
+                                            html.match(/"NAME"\s*:\s*"([^"\\]+)"/);
+                                    if (m && m[1]) {
+                                        var decoded = m[1];
+                                        try { decoded = JSON.parse('"' + m[1] + '"'); } catch (e) {}
+                                        if (!isBad(decoded)) {
+                                            best = decoded.trim();
                                         }
                                     }
                                 }
@@ -233,7 +286,7 @@ class FbLoginActivity : AppCompatActivity() {
                             """.trimIndent(),
                             null
                         )
-                    }, 2200)
+                    }, 2500)
                     return
                 }
 
@@ -288,7 +341,11 @@ class FbLoginActivity : AppCompatActivity() {
         }
         cm.flush()
         stage = "profile"
-        tvStatus.text = "جاري التحقق من الكوكيز واستخراج الاسم الحقيقي والصفحات..."
+        tvStatus.text = if (mode == "refresh_account") {
+            "جاري فحص الجلسة وتحديث الاسم والصفحات تلقائياً..."
+        } else {
+            "جاري التحقق من الكوكيز واستخراج الاسم الحقيقي والصفحات..."
+        }
         webView.loadUrl("https://www.facebook.com/me")
     }
 
@@ -338,7 +395,7 @@ class FbLoginActivity : AppCompatActivity() {
         val finalName = if (!isInvalidAccountTitle(capturedName)) {
             capturedName.trim()
         } else {
-            oldValidName ?: "حساب ($capturedUserId)"
+            oldValidName ?: "حساب فيسبوك ($capturedUserId)"
         }
 
         val boundIds = session.getBoundFbIds()
@@ -386,7 +443,7 @@ class FbLoginActivity : AppCompatActivity() {
     }
 
     private fun executeServerBind(finalName: String, finalNote: String, confirmSwap: Boolean) {
-        tvStatus.text = "جاري تثبيت المقعد في سيرفر الترخيص..."
+        tvStatus.text = "جاري تثبيت المقعد وتحديث البيانات..."
         progressBar.visibility = View.VISIBLE
 
         lifecycleScope.launch {
@@ -425,7 +482,7 @@ class FbLoginActivity : AppCompatActivity() {
 
             Toast.makeText(
                 this@FbLoginActivity,
-                "✅ تم حفظ ($finalName) مع ${extractedPages.size} صفحة في وضع خامل",
+                "✅ الجلسة نشطة — تم تحديث ($finalName) مع ${extractedPages.size} صفحة",
                 Toast.LENGTH_LONG
             ).show()
             finishWithCleanup(Activity.RESULT_OK)
