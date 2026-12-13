@@ -108,7 +108,6 @@ class CampaignDetailsActivity : AppCompatActivity() {
         }
         root.addView(tvHeader)
 
-        // الصف الأول من أزرار الإجراءات المتساوية
         val actionsRow1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, dp(8))
@@ -143,7 +142,6 @@ class CampaignDetailsActivity : AppCompatActivity() {
         actionsRow1.addView(btnEditCampaign)
         root.addView(actionsRow1)
 
-        // الصف الثاني من أزرار الإجراءات المتساوية: نسخ التقرير + تصدير المنشورات الناجحة
         val actionsRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, dp(12))
@@ -282,7 +280,6 @@ class CampaignDetailsActivity : AppCompatActivity() {
 
         listContainer.removeAllViews()
 
-        // ==================== القسم 1: الكروبات المتبقية في الطابور ====================
         val tvQueueTitle = TextView(this).apply {
             text = "⏳ الكروبات المتبقية في الطابور (${remainingArr.length()}):"
             textSize = 15f
@@ -381,7 +378,6 @@ class CampaignDetailsActivity : AppCompatActivity() {
             }
         }
 
-        // ==================== القسم 2: سجل النشر المنفّذ ====================
         val tvLogsTitle = TextView(this).apply {
             text = "📄 سجل النشر المنفّذ (${logs.size}):"
             textSize = 15f
@@ -505,12 +501,13 @@ class CampaignDetailsActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== نافذة تعديل الحملة بتبويبات لكل المنشورات ====================
-
     private fun showEditCampaignTabsDialog(camp: CampaignItem) {
         val extra = db.getRowExtraObject("campaigns", camp.id)
         val variantsArr = extra.optJSONArray("variants")
         var isAnonChecked = extra.optBoolean("anonymous_post", false)
+        val curMinMins = ((extra.optInt("interval_min_sec", camp.intervalSeconds)) / 60).coerceAtLeast(1)
+        val curMaxMins = ((extra.optInt("interval_max_sec", camp.intervalSeconds)) / 60).coerceAtLeast(curMinMins)
+
         val postsList = mutableListOf<String>()
         if (variantsArr != null && variantsArr.length() > 0) {
             for (i in 0 until variantsArr.length()) {
@@ -533,11 +530,31 @@ class CampaignDetailsActivity : AppCompatActivity() {
             setText(camp.title)
         }
 
-        val etMins = EditText(this).apply {
-            hint = "الفاصل الزمني (بالدقائق)"
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            setText(((camp.intervalSeconds / 60).coerceAtLeast(1)).toString())
+        val intervalRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
         }
+
+        val etMinsMin = EditText(this).apply {
+            hint = "من (دقيقة)"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(curMinMins.toString())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+
+        val etMinsMax = EditText(this).apply {
+            hint = "إلى (دقيقة)"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(curMaxMins.toString())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        intervalRow.addView(etMinsMin)
+        intervalRow.addView(etMinsMax)
 
         val anonRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -650,10 +667,10 @@ class CampaignDetailsActivity : AppCompatActivity() {
         container.addView(TextView(this).apply { text = "عنوان الحملة:" })
         container.addView(etTitle)
         container.addView(TextView(this).apply {
-            text = "الفاصل الزمني (بالدقائق):"
+            text = "الفاصل الزمني العشوائي بين المنشورات (من - إلى دقيقة):"
             setPadding(0, dp(10), 0, 0)
         })
-        container.addView(etMins)
+        container.addView(intervalRow)
         container.addView(anonRow)
         container.addView(TextView(this).apply {
             text = "اختر المنشور المطلوب تعديله:"
@@ -674,18 +691,22 @@ class CampaignDetailsActivity : AppCompatActivity() {
                 val finalPosts = cleanedPosts.ifEmpty { listOf(camp.postText) }
 
                 val newTitle = etTitle.text.toString().trim().ifEmpty { camp.title }
-                val newMins = etMins.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 1
-                val newSec = (newMins * 60).coerceAtLeast(15)
+                val rMin = etMinsMin.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 1
+                val rMax = etMinsMax.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: rMin
+                val newMinSec = (minOf(rMin, rMax) * 60).coerceAtLeast(15)
+                val newMaxSec = (maxOf(rMin, rMax) * 60).coerceAtLeast(newMinSec)
 
                 val updatedVariants = JSONArray()
                 finalPosts.forEach { updatedVariants.put(it) }
                 db.setRowExtraField("campaigns", camp.id, "variants", updatedVariants)
                 db.setRowExtraField("campaigns", camp.id, "anonymous_post", isAnonChecked)
+                db.setRowExtraField("campaigns", camp.id, "interval_min_sec", newMinSec)
+                db.setRowExtraField("campaigns", camp.id, "interval_max_sec", newMaxSec)
 
                 val cv = ContentValues().apply {
                     put("title", newTitle)
                     put("post_text", finalPosts.first())
-                    put("interval_seconds", newSec)
+                    put("interval_seconds", newMinSec)
                 }
                 db.writableDatabase.update("campaigns", cv, "id = ?", arrayOf(camp.id.toString()))
                 Toast.makeText(this, "✅ تم حفظ تعديلات جميع المنشورات (${finalPosts.size} منشور)", Toast.LENGTH_SHORT).show()
@@ -694,8 +715,6 @@ class CampaignDetailsActivity : AppCompatActivity() {
             .setNegativeButton("إلغاء", null)
             .show()
     }
-
-    // ==================== تصدير كافة المنشورات الناجحة (Excel CSV / PDF / TXT) ====================
 
     private fun showExportFormatDialog() {
         val items = collectSuccessfulPosts()
