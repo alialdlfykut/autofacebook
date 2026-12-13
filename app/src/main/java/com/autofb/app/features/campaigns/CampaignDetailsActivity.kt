@@ -1,315 +1,224 @@
-package com.autofb.app
+package com.autofb.app.features.campaigns
 
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.View
-import android.widget.*
-import androidx.appcompat.app.AlertDialog
+import android.view.Gravity
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import org.json.JSONArray
-import org.json.JSONObject
+import androidx.core.content.ContextCompat
+import com.autofb.app.R
+import com.autofb.app.core.service.PublishForegroundService
+import com.autofb.app.core.storage.LocalDbHelper
+import com.autofb.app.features.accounts.FbBrowserActivity
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
 
 class CampaignDetailsActivity : AppCompatActivity() {
 
     private lateinit var db: LocalDbHelper
-    private var campaignId: Int = -1
-    private lateinit var tvHeaderTitle: TextView
-    private lateinit var tvHeaderCounts: TextView
-    private lateinit var containerQueue: LinearLayout
-    private lateinit var containerHistory: LinearLayout
-    private lateinit var tvQueueTitle: TextView
-    private lateinit var tvHistoryTitle: TextView
-    private var tvLiveBanner: TextView? = null
-
+    private lateinit var listContainer: LinearLayout
+    private lateinit var tvHeader: TextView
+    private var campaignId: Long = -1L
     private val handler = Handler(Looper.getMainLooper())
-    private var isVisible = false
-
-    private val ticker = object : Runnable {
+    private val refreshRunnable = object : Runnable {
         override fun run() {
-            if (!isVisible) return
             renderDetails()
-            handler.postDelayed(this, 1000L)
+            handler.postDelayed(this, 5000L)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_campaign_details)
-
         db = LocalDbHelper(this)
-        campaignId = intent.getIntExtra("campaign_id", -1)
+        campaignId = intent.getLongExtra("campaign_id", -1L)
 
-        tvHeaderTitle = findViewById(R.id.tvDetailsTitle)
-        tvHeaderCounts = findViewById(R.id.tvDetailsCounts)
-        containerQueue = findViewById(R.id.containerQueueItems)
-        containerHistory = findViewById(R.id.containerHistoryItems)
-        tvQueueTitle = findViewById(R.id.tvQueueSectionTitle)
-        tvHistoryTitle = findViewById(R.id.tvHistorySectionTitle)
-
-        findViewById<ImageButton>(R.id.btnBack).setOnClickListener { finish() }
-
-        // إنشاء شريط العداد التنازلي الحي أعلى قائمة الطابور
-        val parentLayout = containerQueue.parent as? LinearLayout
-        val idx = parentLayout?.indexOfChild(tvQueueTitle) ?: -1
-        if (parentLayout != null && idx >= 0) {
-            val banner = TextView(this).apply {
-                textSize = 13.5f
-                setTypeface(null, android.graphics.Typeface.BOLD)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                visibility = View.GONE
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(10) }
-            }
-            parentLayout.addView(banner, idx)
-            tvLiveBanner = banner
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(ContextCompat.getColor(context, R.color.bg_screen))
+            setPadding(32, 32, 32, 32)
         }
 
-        findViewById<Button>(R.id.btnToggleCampaign).setOnClickListener {
-            val c = db.getAllCampaigns().find { it.id == campaignId } ?: return@setOnClickListener
-            if (c.status == "running") {
-                val i = Intent(this, PublishForegroundService::class.java).apply {
-                    action = PublishForegroundService.ACTION_STOP_CAMPAIGN
-                    putExtra("campaign_id", c.id)
+        tvHeader = TextView(this).apply {
+            textSize = 18f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            setPadding(0, 0, 0, 20)
+        }
+        root.addView(tvHeader)
+
+        val actionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 20)
+        }
+
+        val btnRetryFailed = MaterialButton(this).apply {
+            text = "🔄 إعادة الفاشلة"
+            setOnClickListener {
+                val count = db.retryFailedTasks(campaignId)
+                val camp = db.getCampaignById(campaignId)
+                if (count > 0 && camp != null && camp.postText.isNotBlank()) {
+                    val svc = Intent(this@CampaignDetailsActivity, PublishForegroundService::class.java).apply {
+                        action = PublishForegroundService.ACTION_START
+                        putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, camp.id)
+                        putExtra(PublishForegroundService.EXTRA_POST_TEXT, camp.postText)
+                        putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, camp.intervalSeconds)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svc) else startService(svc)
+                    Toast.makeText(context, "🔄 تمت إعادة جدولة $count مهمة فاشلة.", Toast.LENGTH_SHORT).show()
+                    renderDetails()
+                } else {
+                    Toast.makeText(context, "لا توجد مهام فاشلة لإعادتها.", Toast.LENGTH_SHORT).show()
                 }
-                startService(i)
-                Toast.makeText(this, "تم إيقاف الحملة مؤقتاً", Toast.LENGTH_SHORT).show()
-            } else {
-                db.updateCampaignStatus(c.id, "running")
-                val i = Intent(this, PublishForegroundService::class.java).apply {
-                    action = PublishForegroundService.ACTION_START_CAMPAIGN
-                    putExtra("campaign_id", c.id)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i) else startService(i)
-                Toast.makeText(this, "تم تشغيل الحملة", Toast.LENGTH_SHORT).show()
             }
-            handler.postDelayed({ renderDetails() }, 250)
         }
 
-        findViewById<Button>(R.id.btnEditPosts).setOnClickListener {
-            showEditRemainingPostsDialog()
+        val btnCopyReport = MaterialButton(this).apply {
+            text = "📋 نسخ التقرير"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = 16 }
+            setOnClickListener { copyReportToClipboard() }
         }
 
-        findViewById<Button>(R.id.btnCopyReport).setOnClickListener {
-            copyReportToClipboard(onlySuccess = false)
-        }
+        actionsRow.addView(btnRetryFailed)
+        actionsRow.addView(btnCopyReport)
+        root.addView(actionsRow)
 
-        findViewById<Button>(R.id.btnExportSuccess).setOnClickListener {
-            copyReportToClipboard(onlySuccess = true)
+        listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
+        val scroll = ScrollView(this).apply { addView(listContainer) }
+        root.addView(scroll)
+
+        setContentView(root)
     }
 
     override fun onResume() {
         super.onResume()
-        isVisible = true
-        handler.removeCallbacks(ticker)
-        handler.post(ticker)
+        renderDetails()
+        handler.postDelayed(refreshRunnable, 5000L)
     }
 
     override fun onPause() {
-        isVisible = false
-        handler.removeCallbacks(ticker)
         super.onPause()
+        handler.removeCallbacks(refreshRunnable)
     }
 
     private fun renderDetails() {
-        val c = db.getAllCampaigns().find { it.id == campaignId }
-        if (c == null) {
+        val camp = db.getCampaignById(campaignId)
+        if (camp == null) {
             finish()
             return
         }
+        tvHeader.text = "📋 ${camp.title}\nالإجمالي: ${camp.successCount + camp.failCount} | نجح: ${camp.successCount} ✅ | فشل: ${camp.failCount} ❌"
 
-        val extra = try { JSONObject(c.extraJson) } catch (_: Exception) { JSONObject() }
-        val queue = extra.optJSONArray("queue") ?: JSONArray()
-        val history = extra.optJSONArray("history") ?: JSONArray()
+        val tasks = db.getLogsForCampaign(campaignId)
+        listContainer.removeAllViews()
 
-        val total = c.sentCount + c.failedCount + queue.length()
-        tvHeaderTitle.text = "📋 ${c.title}"
-        tvHeaderCounts.text = "الإجمالي: $total  |  نجح: ${c.sentCount} ✅  |  فشل: ${c.failedCount} ❌  |  المتبقي: ${queue.length()} ⏳"
-
-        // تحديث شريط العداد التنازلي الحي بالثواني
-        val banner = tvLiveBanner
-        if (banner != null) {
-            if (c.status == "running") {
-                banner.visibility = View.VISIBLE
-                val nextPostAtMs = extra.optLong("next_post_at_ms", 0L)
-                val chosenWaitSec = extra.optInt("chosen_wait_sec", 0)
-                val actionLabel = extra.optString("current_action_label", "")
-                val now = System.currentTimeMillis()
-
-                if (nextPostAtMs > now) {
-                    val remSec = ((nextPostAtMs - now) / 1000L).toInt().coerceAtLeast(1)
-                    val mm = remSec / 60
-                    val ss = remSec % 60
-                    val chosenInfo = if (chosenWaitSec > 0) " — اختير عشوائياً ($chosenWaitSec ث)" else ""
-                    banner.text = "⏳ المنشور التالي بعد: ${String.format("%02d:%02d", mm, ss)} ($remSec ثانية)$chosenInfo"
-                    banner.setTextColor(Color.parseColor("#92400E"))
-                    banner.setBackgroundColor(Color.parseColor("#FEF3C7"))
-                } else if (actionLabel.isNotBlank()) {
-                    banner.text = actionLabel
-                    banner.setTextColor(Color.parseColor("#065F46"))
-                    banner.setBackgroundColor(Color.parseColor("#D1FAE5"))
-                } else {
-                    banner.text = "⚡ جاري تجهيز المنشور التالي..."
-                    banner.setTextColor(Color.parseColor("#1E40AF"))
-                    banner.setBackgroundColor(Color.parseColor("#DBEAFE"))
-                }
-            } else {
-                banner.visibility = View.GONE
-            }
-        }
-
-        // عرض الطابور المتبقي
-        tvQueueTitle.text = "⏳ الكروبات المتبقية في الطابور (${queue.length()}):"
-        containerQueue.removeAllViews()
-        for (i in 0 until queue.length()) {
-            val item = queue.optJSONObject(i) ?: continue
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setBackgroundResource(R.drawable.bg_card_rounded)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(8) }
-            }
-
-            val btnRemove = Button(this).apply {
-                text = "🗑️ حذف"
-                setTextColor(Color.WHITE)
-                textSize = 12f
-                setBackgroundResource(R.drawable.bg_btn_red)
-                layoutParams = LinearLayout.LayoutParams(dp(74), dp(36)).apply { marginEnd = dp(10) }
-                setOnClickListener {
-                    removeQueueItemAt(i)
-                }
-            }
-
-            val infoCol = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-
-            val tvName = TextView(this).apply {
-                text = "${i + 1}. ${item.optString("target_name", "")}"
-                textSize = 13.5f
-                setTextColor(Color.parseColor("#111827"))
-                setTypeface(null, android.graphics.Typeface.BOLD)
-            }
-            val tvAcc = TextView(this).apply {
-                text = "بواسطة: ${item.optString("account_name", "")} (${item.optString("identity_label", "")})"
-                textSize = 11.5f
-                setTextColor(Color.parseColor("#6B7280"))
-            }
-
-            infoCol.addView(tvName)
-            infoCol.addView(tvAcc)
-            row.addView(btnRemove)
-            row.addView(infoCol)
-            containerQueue.addView(row)
-        }
-
-        // عرض سجل النشر المنفذ
-        tvHistoryTitle.text = "📄 سجل النشر المنفّذ (${history.length()}):"
-        containerHistory.removeAllViews()
-        for (i in history.length() - 1 downTo 0) {
-            val h = history.optJSONObject(i) ?: continue
-            val ok = h.optBoolean("success", false)
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundResource(R.drawable.bg_card_rounded)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(8) }
-            }
-
-            val statusTag = if (ok) "[✅ تم النشر]" else "[❌ فشل/توقف]"
-            val tvTitle = TextView(this).apply {
-                text = "${h.optString("target_name", "")}  $statusTag"
-                textSize = 13.5f
-                setTextColor(if (ok) Color.parseColor("#065F46") else Color.parseColor("#991B1B"))
-                setTypeface(null, android.graphics.Typeface.BOLD)
-            }
-            val tvSub = TextView(this).apply {
-                text = "الحساب: ${h.optString("account_name", "")} (${h.optString("identity_label", "")})\nالتفاصيل: ${h.optString("detail", "")}"
-                textSize = 12f
-                setTextColor(Color.parseColor("#374151"))
-            }
-            card.addView(tvTitle)
-            card.addView(tvSub)
-            containerHistory.addView(card)
-        }
-    }
-
-    private fun removeQueueItemAt(index: Int) {
-        val c = db.getAllCampaigns().find { it.id == campaignId } ?: return
-        val extra = JSONObject(c.extraJson)
-        val queue = extra.optJSONArray("queue") ?: return
-        if (index in 0 until queue.length()) {
-            queue.remove(index)
-            extra.put("queue", queue)
-            db.updateCampaignProgress(c.id, c.status, c.sentCount, c.failedCount, extra.toString())
-            renderDetails()
-        }
-    }
-
-    private fun showEditRemainingPostsDialog() {
-        val c = db.getAllCampaigns().find { it.id == campaignId } ?: return
-        val extra = JSONObject(c.extraJson)
-        val queue = extra.optJSONArray("queue") ?: JSONArray()
-        if (queue.length() == 0) {
-            Toast.makeText(this, "لا توجد منشورات متبقية للتعديل", Toast.LENGTH_SHORT).show()
+        if (tasks.isEmpty()) {
+            listContainer.addView(TextView(this).apply {
+                text = "لا توجد تفاصيل مهام."
+                gravity = Gravity.CENTER
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            })
             return
         }
 
-        val currentText = queue.optJSONObject(0)?.optString("post_text", "") ?: ""
-        val et = EditText(this).apply {
-            setText(currentText)
-            minLines = 4
-        }
-
-        AlertDialog.Builder(this)
-            .setTitle("تعديل نص المنشورات المتبقية")
-            .setView(et)
-            .setPositiveButton("حفظ التعديل") { _, _ ->
-                val newText = et.text.toString().trim()
-                for (i in 0 until queue.length()) {
-                    queue.optJSONObject(i)?.put("post_text", newText)
-                }
-                extra.put("queue", queue)
-                db.updateCampaignProgress(c.id, c.status, c.sentCount, c.failedCount, extra.toString())
-                Toast.makeText(this, "✅ تم تحديث النص لجميع المنشورات المتبقية", Toast.LENGTH_SHORT).show()
+        for (t in tasks) {
+            val card = MaterialCardView(this).apply {
+                radius = 28f
+                cardElevation = 2f
+                setCardBackgroundColor(ContextCompat.getColor(context, R.color.card_bg))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = 18 }
             }
-            .setNegativeButton("إلغاء", null)
-            .show()
+
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(30, 24, 30, 24)
+            }
+
+            val status = t.optString("status")
+            val statusIcon = when (status) {
+                "success" -> "✅ نجح"
+                "failed" -> "❌ فشل"
+                else -> "⏳ قيد الانتظار"
+            }
+
+            val tvName = TextView(this).apply {
+                text = "${t.optString("group_name")}  [$statusIcon]"
+                textSize = 15f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            }
+
+            val msg = t.optString("message")
+            val reasonText = if (msg.isNotBlank()) "السبب/الحالة: $msg" else "بانتظار التنفيذ..."
+            val tvNote = TextView(this).apply {
+                text = reasonText
+                textSize = 13f
+                setTextColor(
+                    if (status == "failed") ContextCompat.getColor(context, R.color.danger)
+                    else ContextCompat.getColor(context, R.color.text_secondary)
+                )
+                setPadding(0, 8, 0, 12)
+            }
+
+            val btnsRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            val btnOpenGroup = MaterialButton(this).apply {
+                text = "🔗 رابط المجموعة"
+                setOnClickListener {
+                    val g = db.getAllGroups().firstOrNull { it.name == t.optString("group_name") }
+                    if (g != null) openInSessionBrowser(g.url.replace("m.facebook.com", "www.facebook.com"))
+                    else Toast.makeText(context, "رابط الكروب غير محفوظ", Toast.LENGTH_SHORT).show()
+                }
+            }
+            btnsRow.addView(btnOpenGroup)
+
+
+            box.addView(tvName)
+            box.addView(tvNote)
+            box.addView(btnsRow)
+            card.addView(box)
+            listContainer.addView(card)
+        }
     }
 
-    private fun copyReportToClipboard(onlySuccess: Boolean) {
-        val c = db.getAllCampaigns().find { it.id == campaignId } ?: return
-        val extra = JSONObject(c.extraJson)
-        val history = extra.optJSONArray("history") ?: JSONArray()
+    private fun openInSessionBrowser(url: String) {
+        val i = Intent(this, FbBrowserActivity::class.java).apply {
+            putExtra("target_url", url)
+        }
+        startActivity(i)
+    }
+
+    private fun copyReportToClipboard() {
+        val camp = db.getCampaignById(campaignId) ?: return
+        val tasks = db.getLogsForCampaign(campaignId)
         val sb = StringBuilder()
-        sb.append("📊 تقرير ${c.title}\n\n")
-        for (i in 0 until history.length()) {
-            val h = history.optJSONObject(i) ?: continue
-            val ok = h.optBoolean("success", false)
-            if (onlySuccess && !ok) continue
-            sb.append("${if (ok) "✅" else "❌"} ${h.optString("target_name", "")} - ${h.optString("detail", "")}\n")
+        sb.append("تقرير الحملة: ${camp.title}\n")
+        sb.append("الإجمالي: ${camp.successCount + camp.failCount} | نجح: ${camp.successCount} | فشل: ${camp.failCount}\n\n")
+        for (t in tasks) {
+            sb.append("• ${t.optString("group_name")} [${t.optString("status")}]\n")
+            sb.append("  الحساب: ${t.optString("account_name")} | الهوية: ${t.optString("identity_name")}\n")
+            sb.append("  الملاحظة: ${t.optString("message")}\n")
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("CampaignReport", sb.toString()))
-        Toast.makeText(this, "تم نسخ التقرير إلى الحافظة", Toast.LENGTH_SHORT).show()
+        cm.setPrimaryClip(ClipData.newPlainText("Campaign Report", sb.toString()))
+        Toast.makeText(this, "📋 تم نسخ التقرير بالكامل.", Toast.LENGTH_SHORT).show()
     }
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 }
