@@ -1,32 +1,31 @@
-package com.autofb.app
+package com.autofb.app.features.campaigns
 
 import android.content.Intent
-import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
-import android.view.View
-import android.widget.*
-import androidx.appcompat.app.AlertDialog
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import org.json.JSONArray
-import org.json.JSONObject
+import androidx.core.content.ContextCompat
+import com.autofb.app.R
+import com.autofb.app.core.service.PublishForegroundService
+import com.autofb.app.core.storage.LocalDbHelper
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
 
 class CampaignsActivity : AppCompatActivity() {
 
     private lateinit var db: LocalDbHelper
-    private lateinit var containerCampaigns: LinearLayout
-    private lateinit var tvEmpty: TextView
-    private val refreshHandler = Handler(Looper.getMainLooper())
-    private var isVisible = false
-
-    private val tickerRunnable = object : Runnable {
+    private lateinit var container: LinearLayout
+    private val handler = Handler(Looper.getMainLooper())
+    private val refreshRunnable = object : Runnable {
         override fun run() {
-            if (!isVisible) return
             renderCampaigns()
-            refreshHandler.postDelayed(this, 1000L)
+            handler.postDelayed(this, 5000L)
         }
     }
 
@@ -35,215 +34,154 @@ class CampaignsActivity : AppCompatActivity() {
         setContentView(R.layout.activity_campaigns)
 
         db = LocalDbHelper(this)
-        containerCampaigns = findViewById(R.id.containerCampaigns)
-        tvEmpty = findViewById(R.id.tvEmptyCampaigns)
+        container = findViewById(R.id.llCampaignsContainer)
 
-        findViewById<ImageButton>(R.id.btnBack).setOnClickListener { finish() }
-
-        findViewById<Button>(R.id.btnEmergencyStopAll).setOnClickListener {
+        findViewById<MaterialButton>(R.id.btnEmergencyStop).setOnClickListener {
+            db.pauseAllCampaigns()
             val stopIntent = Intent(this, PublishForegroundService::class.java).apply {
-                action = PublishForegroundService.ACTION_EMERGENCY_STOP_ALL
+                action = PublishForegroundService.ACTION_STOP
             }
             startService(stopIntent)
-            Toast.makeText(this, "🚨 تم إيقاف جميع الحملات فوراً", Toast.LENGTH_SHORT).show()
-            refreshHandler.postDelayed({ renderCampaigns() }, 300)
+            Toast.makeText(this, "🚨 تم إيقاف جميع الحملات فوراً.", Toast.LENGTH_LONG).show()
+            renderCampaigns()
         }
     }
 
     override fun onResume() {
         super.onResume()
-        isVisible = true
-        refreshHandler.removeCallbacks(tickerRunnable)
-        refreshHandler.post(tickerRunnable)
+        renderCampaigns()
+        handler.postDelayed(refreshRunnable, 5000L)
     }
 
     override fun onPause() {
-        isVisible = false
-        refreshHandler.removeCallbacks(tickerRunnable)
         super.onPause()
+        handler.removeCallbacks(refreshRunnable)
     }
 
     private fun renderCampaigns() {
-        containerCampaigns.removeAllViews()
-        val campaigns = db.getAllCampaigns()
-        if (campaigns.isEmpty()) {
-            tvEmpty.visibility = View.VISIBLE
+        val list = db.getAllCampaigns()
+        container.removeAllViews()
+
+        if (list.isEmpty()) {
+            val empty = TextView(this).apply {
+                text = "لا توجد حملات بعد."
+                gravity = Gravity.CENTER
+                setPadding(0, 60, 0, 0)
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            }
+            container.addView(empty)
             return
         }
-        tvEmpty.visibility = View.GONE
 
-        for (c in campaigns) {
-            val extra = try { JSONObject(c.extraJson) } catch (_: Exception) { JSONObject() }
-            val queue = extra.optJSONArray("queue") ?: JSONArray()
-            val remaining = queue.length()
-
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundResource(R.drawable.bg_card_rounded)
-                setPadding(dp(14), dp(14), dp(14), dp(14))
+        for (c in list) {
+            val card = MaterialCardView(this).apply {
+                radius = 36f
+                cardElevation = 3f
+                setCardBackgroundColor(ContextCompat.getColor(context, R.color.card_bg))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(12) }
+                ).apply { bottomMargin = 20 }
+                setOnClickListener {
+                    startActivity(Intent(this@CampaignsActivity, CampaignDetailsActivity::class.java).apply {
+                        putExtra("campaign_id", c.id)
+                    })
+                }
             }
 
-            val statusLabel = when (c.status) {
-                "running" -> "🟢 قيد التشغيل"
-                "paused" -> "⏸️ متوقفة مؤقتاً"
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(36, 30, 36, 30)
+            }
+
+            val badge = when (c.status) {
+                "running" -> "🟢 نشطة"
+                "paused" -> "⏸ متوقفة مؤقتاً"
                 "completed" -> "✅ مكتملة"
-                else -> c.status
+                else -> "🔴 متوقفة"
             }
 
-            val tvHeader = TextView(this).apply {
-                text = "${c.title} — $statusLabel"
-                textSize = 15f
-                setTextColor(Color.parseColor("#111827"))
+            val tvTitle = TextView(this).apply {
+                text = "${c.title}  [$badge]"
+                textSize = 16f
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
                 setTypeface(null, android.graphics.Typeface.BOLD)
             }
-            card.addView(tvHeader)
-
-            val minD = c.delayMinSec / 60
-            val maxD = c.delayMaxSec / 60
-            val intervalText = if (c.delayMinSec < 60) {
-                "الفاصل: ${c.delayMinSec}-${c.delayMaxSec} ث"
-            } else {
-                "الفاصل: $minD-$maxD د"
-            }
-
             val tvStats = TextView(this).apply {
-                text = "نجاح: ${c.sentCount} ✅  |  فشل: ${c.failedCount} ❌  |  المتبقي بالطابور: $remaining  |  $intervalText"
-                textSize = 12.5f
-                setTextColor(Color.parseColor("#374151"))
-                setPadding(0, dp(4), 0, dp(6))
-            }
-            card.addView(tvStats)
-
-            // شريط العداد التنازلي الحي بالثواني أو الحالة المباشرة للنشر
-            if (c.status == "running") {
-                val nextPostAtMs = extra.optLong("next_post_at_ms", 0L)
-                val chosenWaitSec = extra.optInt("chosen_wait_sec", 0)
-                val actionLabel = extra.optString("current_action_label", "")
-                val now = System.currentTimeMillis()
-
-                val tvLiveCountdown = TextView(this).apply {
-                    textSize = 13f
-                    setTypeface(null, android.graphics.Typeface.BOLD)
-                    setPadding(dp(10), dp(8), dp(10), dp(8))
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = dp(8) }
-
-                    if (nextPostAtMs > now) {
-                        val remSec = ((nextPostAtMs - now) / 1000L).toInt().coerceAtLeast(1)
-                        val mm = remSec / 60
-                        val ss = remSec % 60
-                        val chosenTxt = if (chosenWaitSec > 0) " (اختير عشوائياً: ${chosenWaitSec} ث)" else ""
-                        text = "⏳ المنشور التالي بعد: ${String.format("%02d:%02d", mm, ss)} ($remSec ثانية)$chosenTxt"
-                        setTextColor(Color.parseColor("#92400E"))
-                        setBackgroundColor(Color.parseColor("#FEF3C7"))
-                    } else if (actionLabel.isNotBlank()) {
-                        text = actionLabel
-                        setTextColor(Color.parseColor("#065F46"))
-                        setBackgroundColor(Color.parseColor("#D1FAE5"))
-                    } else {
-                        text = "⚡ جاري تحضير المنشور التالي..."
-                        setTextColor(Color.parseColor("#1E40AF"))
-                        setBackgroundColor(Color.parseColor("#DBEAFE"))
-                    }
-                }
-                card.addView(tvLiveCountdown)
-            }
-
-            // صف الأزرار الأول: تشغيل/إيقاف + حذف
-            val row1 = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(6) }
-            }
-
-            val btnToggle = Button(this).apply {
-                text = if (c.status == "running") "⏹️ إيقاف" else "▶️ استئناف المتبقي"
-                setTextColor(Color.WHITE)
-                textSize = 12.5f
-                setBackgroundResource(if (c.status == "running") R.drawable.bg_btn_red else R.drawable.bg_btn_green)
-                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(6) }
-                setOnClickListener {
-                    if (c.status == "running") {
-                        val i = Intent(this@CampaignsActivity, PublishForegroundService::class.java).apply {
-                            action = PublishForegroundService.ACTION_STOP_CAMPAIGN
-                            putExtra("campaign_id", c.id)
-                        }
-                        startService(i)
-                    } else {
-                        if (remaining == 0) {
-                            Toast.makeText(this@CampaignsActivity, "لا توجد منشورات متبقية في الطابور", Toast.LENGTH_SHORT).show()
-                            return@setOnClickListener
-                        }
-                        db.updateCampaignStatus(c.id, "running")
-                        val i = Intent(this@CampaignsActivity, PublishForegroundService::class.java).apply {
-                            action = PublishForegroundService.ACTION_START_CAMPAIGN
-                            putExtra("campaign_id", c.id)
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i) else startService(i)
-                    }
-                    refreshHandler.postDelayed({ renderCampaigns() }, 250)
-                }
-            }
-
-            val btnDelete = Button(this).apply {
-                text = "🗑️ حذف"
-                setTextColor(Color.WHITE)
-                textSize = 12.5f
-                setBackgroundResource(R.drawable.bg_btn_red)
-                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
-                setOnClickListener {
-                    AlertDialog.Builder(this@CampaignsActivity)
-                        .setTitle("حذف الحملة")
-                        .setMessage("هل تريد حذف هذه الحملة نهائياً؟")
-                        .setPositiveButton("حذف") { _, _ ->
-                            if (c.status == "running") {
-                                val i = Intent(this@CampaignsActivity, PublishForegroundService::class.java).apply {
-                                    action = PublishForegroundService.ACTION_STOP_CAMPAIGN
-                                    putExtra("campaign_id", c.id)
-                                }
-                                startService(i)
-                            }
-                            db.deleteCampaign(c.id)
-                            renderCampaigns()
-                        }
-                        .setNegativeButton("إلغاء", null)
-                        .show()
-                }
-            }
-
-            row1.addView(btnToggle)
-            row1.addView(btnDelete)
-            card.addView(row1)
-
-            // زر التفاصيل والطابور
-            val btnDetails = Button(this).apply {
-                text = "📋 تفاصيل الحملة والكروبات المتبقية ($remaining متبقي)"
-                setTextColor(Color.WHITE)
+                text = "الإجمالي: ${c.successCount + c.failCount} | نجح: ${c.successCount} ✅ | فشل: ${c.failCount} ❌"
                 textSize = 13f
-                setBackgroundResource(R.drawable.bg_btn_blue)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(42)
-                )
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                setPadding(0, 8, 0, 16)
+            }
+
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+            val btnDetails = MaterialButton(this).apply {
+                text = "📋 التفاصيل"
                 setOnClickListener {
-                    val intent = Intent(this@CampaignsActivity, CampaignDetailsActivity::class.java)
-                    intent.putExtra("campaign_id", c.id)
-                    startActivity(intent)
+                    startActivity(Intent(this@CampaignsActivity, CampaignDetailsActivity::class.java).apply {
+                        putExtra("campaign_id", c.id)
+                    })
                 }
             }
-            card.addView(btnDetails)
+            row.addView(btnDetails)
 
-            containerCampaigns.addView(card)
+            if (c.status == "running") {
+                val btnPause = MaterialButton(this).apply {
+                    text = "⏸ إيقاف"
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginStart = 12 }
+                    setOnClickListener {
+                        db.updateCampaignStatus(c.id, "paused")
+                        startService(Intent(this@CampaignsActivity, PublishForegroundService::class.java).apply {
+                            action = PublishForegroundService.ACTION_STOP
+                        })
+                        renderCampaigns()
+                    }
+                }
+                row.addView(btnPause)
+            } else if (c.status == "paused") {
+                val btnResume = MaterialButton(this).apply {
+                    text = "▶️ استئناف"
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginStart = 12 }
+                    setOnClickListener {
+                        db.updateCampaignStatus(c.id, "running")
+                        val svc = Intent(this@CampaignsActivity, PublishForegroundService::class.java).apply {
+                            action = PublishForegroundService.ACTION_START
+                            putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, c.id)
+                            putExtra(PublishForegroundService.EXTRA_POST_TEXT, c.postText)
+                            putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, c.intervalSeconds)
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svc) else startService(svc)
+                        renderCampaigns()
+                    }
+                }
+                row.addView(btnResume)
+            }
+
+            val btnDelete = MaterialButton(this).apply {
+                text = "🗑"
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = 12 }
+                setOnClickListener {
+                    db.deleteCampaign(c.id)
+                    renderCampaigns()
+                }
+            }
+            row.addView(btnDelete)
+
+            box.addView(tvTitle)
+            box.addView(tvStats)
+            box.addView(row)
+            card.addView(box)
+            container.addView(card)
         }
     }
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 }
