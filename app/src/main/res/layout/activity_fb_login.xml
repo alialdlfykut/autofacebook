@@ -18,8 +18,7 @@
         android:id="@+id/progressFbLogin"
         style="?android:attr/progressBarStyleHorizontal"
         android:layout_width="match_parent"
-        android:layout_height="4dp"
-        android:indeterminate="true"
+        android:layout_height="wrap_content"
         android:visibility="gone" />
 
     <WebView
