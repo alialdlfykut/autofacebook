@@ -52,7 +52,7 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     companion object {
         private const val DB_NAME = "autofb_local.db"
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 9
 
         @Volatile
         private var instance: LocalDbHelper? = null
@@ -142,19 +142,60 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        ensureSchema(db)
+    }
+
+    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // لا ننهار إذا كانت قاعدة الجهاز من نسخة أحدث (مثلاً v8)؛
+        // نكمل الأعمدة الناقصة ونحتفظ بالبيانات الموجودة.
+        ensureSchema(db)
+    }
+
+    private fun ensureSchema(db: SQLiteDatabase) {
         onCreate(db)
-        try {
-            db.execSQL("ALTER TABLE accounts ADD COLUMN note TEXT DEFAULT ''")
-        } catch (_: Exception) { }
-        try {
-            db.execSQL("ALTER TABLE accounts ADD COLUMN status TEXT DEFAULT 'ready'")
-        } catch (_: Exception) { }
-        try {
-            db.execSQL("ALTER TABLE accounts ADD COLUMN error_reason TEXT DEFAULT ''")
-        } catch (_: Exception) { }
-        try {
-            db.execSQL("ALTER TABLE accounts ADD COLUMN publish_personal INTEGER DEFAULT 1")
-        } catch (_: Exception) { }
+        val columns = mapOf(
+            "accounts" to listOf(
+                "fb_user_id TEXT DEFAULT ''", "name TEXT DEFAULT ''",
+                "note TEXT DEFAULT ''", "cookies TEXT DEFAULT ''",
+                "status TEXT DEFAULT 'ready'", "error_reason TEXT DEFAULT ''",
+                "publish_personal INTEGER DEFAULT 1"
+            ),
+            "account_pages" to listOf(
+                "account_id INTEGER DEFAULT 0", "page_id TEXT DEFAULT ''",
+                "page_name TEXT DEFAULT ''", "is_enabled INTEGER DEFAULT 0"
+            ),
+            "groups" to listOf(
+                "group_id TEXT DEFAULT ''", "name TEXT DEFAULT ''",
+                "url TEXT DEFAULT ''", "category TEXT DEFAULT 'عام'",
+                "is_selected INTEGER DEFAULT 1"
+            ),
+            "campaigns" to listOf(
+                "title TEXT DEFAULT ''", "post_text TEXT DEFAULT ''",
+                "media_paths TEXT DEFAULT '[]'", "interval_seconds INTEGER DEFAULT 30",
+                "status TEXT DEFAULT 'idle'", "success_count INTEGER DEFAULT 0",
+                "fail_count INTEGER DEFAULT 0", "created_at TEXT DEFAULT ''"
+            ),
+            "publish_logs" to listOf(
+                "campaign_id INTEGER DEFAULT 0", "account_name TEXT DEFAULT ''",
+                "identity_name TEXT DEFAULT ''", "group_name TEXT DEFAULT ''",
+                "status TEXT DEFAULT ''", "message TEXT DEFAULT ''",
+                "created_at TEXT DEFAULT ''"
+            )
+        )
+        for ((table, defs) in columns) {
+            val existing = mutableSetOf<String>()
+            try {
+                db.rawQuery("PRAGMA table_info($table)", null).use { cur ->
+                    while (cur.moveToNext()) existing.add(cur.getString(1))
+                }
+            } catch (_: Exception) { }
+            for (def in defs) {
+                val col = def.substringBefore(' ')
+                if (col !in existing) {
+                    try { db.execSQL("ALTER TABLE $table ADD COLUMN $def") } catch (_: Exception) { }
+                }
+            }
+        }
     }
 
     override fun onConfigure(db: SQLiteDatabase) {
