@@ -5,12 +5,16 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.drawable.GradientDrawable
 import android.graphics.pdf.PdfDocument
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.view.Gravity
 import android.widget.EditText
 import android.widget.HorizontalScrollView
@@ -20,6 +24,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.autofb.app.R
@@ -30,7 +35,6 @@ import com.autofb.app.features.accounts.FbBrowserActivity
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 
@@ -56,6 +60,35 @@ class CampaignDetailsActivity : AppCompatActivity() {
         val accountInfo: String
     )
 
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun styledButton(
+        label: String,
+        bgHex: String,
+        endMarginDp: Int = 0,
+        weight: Float = 1f,
+        onClick: () -> Unit
+    ): MaterialButton {
+        return MaterialButton(this).apply {
+            text = label
+            textSize = 12.5f
+            isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            cornerRadius = dp(14)
+            insetTop = 0
+            insetBottom = 0
+            minHeight = dp(42)
+            minimumHeight = dp(42)
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor(bgHex))
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), weight).apply {
+                if (endMarginDp > 0) marginEnd = dp(endMarginDp)
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         db = LocalDbHelper.getInstance(this)
@@ -64,90 +97,64 @@ class CampaignDetailsActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(ContextCompat.getColor(context, R.color.bg_screen))
-            setPadding(28, 28, 28, 28)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
         }
 
         tvHeader = TextView(this).apply {
-            textSize = 17f
+            textSize = 16.5f
             setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-            setPadding(0, 0, 0, 16)
+            setPadding(0, 0, 0, dp(12))
         }
         root.addView(tvHeader)
 
-        // الصف الأول من أزرار الإجراءات
+        // الصف الأول من أزرار الإجراءات المتساوية
         val actionsRow1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, 10)
+            setPadding(0, 0, 0, dp(8))
         }
 
-        val btnResumeOrRestart = MaterialButton(this).apply {
-            text = "▶️ تشغيل / استئناف"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 10
-            }
-            setOnClickListener {
-                val camp = db.getAllCampaigns().find { it.id == campaignId }
-                if (camp != null) {
-                    db.updateCampaignProgress(camp.id, "running", camp.successCount, camp.failCount)
-                    val svc = Intent(this@CampaignDetailsActivity, PublishForegroundService::class.java).apply {
-                        action = PublishForegroundService.ACTION_START
-                        putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, camp.id)
-                        putExtra(PublishForegroundService.EXTRA_POST_TEXT, camp.postText)
-                        putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, camp.intervalSeconds)
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        ContextCompat.startForegroundService(this@CampaignDetailsActivity, svc)
-                    } else {
-                        startService(svc)
-                    }
-                    Toast.makeText(context, "🚀 تم تشغيل الحملة.", Toast.LENGTH_SHORT).show()
-                    renderDetails()
+        val btnResumeOrRestart = styledButton("▶️ تشغيل / استئناف", "#1877F2", 8) {
+            val camp = db.getAllCampaigns().find { it.id == campaignId }
+            if (camp != null) {
+                db.updateCampaignProgress(camp.id, "running", camp.successCount, camp.failCount)
+                val svc = Intent(this@CampaignDetailsActivity, PublishForegroundService::class.java).apply {
+                    action = PublishForegroundService.ACTION_START
+                    putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, camp.id)
+                    putExtra(PublishForegroundService.EXTRA_POST_TEXT, camp.postText)
+                    putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, camp.intervalSeconds)
                 }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ContextCompat.startForegroundService(this@CampaignDetailsActivity, svc)
+                } else {
+                    startService(svc)
+                }
+                Toast.makeText(this, "🚀 تم تشغيل الحملة.", Toast.LENGTH_SHORT).show()
+                renderDetails()
             }
         }
 
-        val btnEditCampaign = MaterialButton(
-            this,
-            null,
-            com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = "✏️ تعديل المنشورات"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener {
-                val camp = db.getAllCampaigns().find { it.id == campaignId } ?: return@setOnClickListener
-                showEditCampaignTabsDialog(camp)
-            }
+        val btnEditCampaign = styledButton("✏️ تعديل المنشورات", "#0284C7") {
+            val camp = db.getAllCampaigns().find { it.id == campaignId } ?: return@styledButton
+            showEditCampaignTabsDialog(camp)
         }
 
         actionsRow1.addView(btnResumeOrRestart)
         actionsRow1.addView(btnEditCampaign)
         root.addView(actionsRow1)
 
-        // الصف الثاني من أزرار الإجراءات: نسخ التقرير + تصدير المنشورات الناجحة
+        // الصف الثاني من أزرار الإجراءات المتساوية: نسخ التقرير + تصدير المنشورات الناجحة
         val actionsRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, 16)
+            setPadding(0, 0, 0, dp(12))
         }
 
-        val btnCopyReport = MaterialButton(
-            this,
-            null,
-            com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = "📋 نسخ التقرير"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 10
-            }
-            setOnClickListener { copyReportToClipboard() }
+        val btnCopyReport = styledButton("📋 نسخ التقرير", "#475569", 8) {
+            copyReportToClipboard()
         }
 
-        val btnExportSuccess = MaterialButton(this).apply {
-            text = "📤 تصدير الناجح"
-            setBackgroundColor(ContextCompat.getColor(context, R.color.success))
-            setTextColor(ContextCompat.getColor(context, R.color.white))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { showExportFormatDialog() }
+        val btnExportSuccess = styledButton("📤 تصدير الناجح", "#16A34A") {
+            showExportFormatDialog()
         }
 
         actionsRow2.addView(btnCopyReport)
@@ -224,7 +231,6 @@ class CampaignDetailsActivity : AppCompatActivity() {
             return result
         }
 
-        // احتياطي: استخراج من السجل إذا كانت الحملة قديمة
         val logs = db.getLogsForCampaign(campaignId)
         for (log in logs.reversed()) {
             if (log.optString("status") == "success") {
@@ -282,7 +288,7 @@ class CampaignDetailsActivity : AppCompatActivity() {
             textSize = 15f
             setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.primary))
-            setPadding(0, 6, 0, 10)
+            setPadding(0, dp(4), 0, dp(8))
         }
         listContainer.addView(tvQueueTitle)
 
@@ -291,7 +297,7 @@ class CampaignDetailsActivity : AppCompatActivity() {
                 text = "لا توجد كروبات متبقية في انتظار النشر."
                 textSize = 13f
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                setPadding(8, 4, 8, 16)
+                setPadding(dp(8), dp(4), dp(8), dp(12))
             })
         } else {
             for (i in 0 until remainingArr.length()) {
@@ -302,27 +308,27 @@ class CampaignDetailsActivity : AppCompatActivity() {
                 val idnLabel = taskObj.optString("identity_label", "")
 
                 val qCard = MaterialCardView(this).apply {
-                    radius = 24f
-                    cardElevation = 2f
+                    radius = dp(16).toFloat()
+                    cardElevation = dp(2).toFloat()
                     setCardBackgroundColor(ContextCompat.getColor(context, R.color.card_bg))
                     strokeColor = ContextCompat.getColor(context, R.color.card_stroke)
                     strokeWidth = 2
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = 12 }
+                    ).apply { bottomMargin = dp(10) }
                 }
 
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(22, 16, 22, 16)
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
                 }
 
                 val infoCol = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        marginEnd = 10
+                        marginEnd = dp(10)
                     }
                 }
 
@@ -341,8 +347,19 @@ class CampaignDetailsActivity : AppCompatActivity() {
 
                 val btnRemoveFromQueue = MaterialButton(this).apply {
                     text = "🗑️ حذف"
-                    setBackgroundColor(ContextCompat.getColor(context, R.color.danger))
-                    setTextColor(ContextCompat.getColor(context, R.color.white))
+                    textSize = 12f
+                    isAllCaps = false
+                    cornerRadius = dp(14)
+                    insetTop = 0
+                    insetBottom = 0
+                    minHeight = dp(40)
+                    minimumHeight = dp(40)
+                    backgroundTintList = ColorStateList.valueOf(Color.parseColor("#DC2626"))
+                    setTextColor(Color.WHITE)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        dp(40)
+                    )
                     setOnClickListener {
                         AlertDialog.Builder(this@CampaignDetailsActivity)
                             .setTitle("🗑️ إزالة من طابور الحملة")
@@ -370,7 +387,7 @@ class CampaignDetailsActivity : AppCompatActivity() {
             textSize = 15f
             setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-            setPadding(0, 18, 0, 10)
+            setPadding(0, dp(14), 0, dp(8))
         }
         listContainer.addView(tvLogsTitle)
 
@@ -379,7 +396,7 @@ class CampaignDetailsActivity : AppCompatActivity() {
                 text = "لا توجد سجلات منفّذة بعد."
                 gravity = Gravity.CENTER
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                setPadding(0, 12, 0, 24)
+                setPadding(0, dp(10), 0, dp(20))
             })
             return
         }
@@ -394,18 +411,18 @@ class CampaignDetailsActivity : AppCompatActivity() {
             val isPendingApproval = isSuccess && message.contains("موافقة")
 
             val card = MaterialCardView(this).apply {
-                radius = 24f
-                cardElevation = 2f
+                radius = dp(16).toFloat()
+                cardElevation = dp(2).toFloat()
                 setCardBackgroundColor(ContextCompat.getColor(context, R.color.card_bg))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = 14 }
+                ).apply { bottomMargin = dp(12) }
             }
 
             val box = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(24, 20, 24, 20)
+                setPadding(dp(16), dp(14), dp(16), dp(14))
             }
 
             val statusIcon = when {
@@ -432,13 +449,12 @@ class CampaignDetailsActivity : AppCompatActivity() {
                     if (!isSuccess) ContextCompat.getColor(context, R.color.danger)
                     else ContextCompat.getColor(context, R.color.text_secondary)
                 )
-                setPadding(0, 6, 0, 12)
+                setPadding(0, dp(4), 0, dp(10))
             }
 
             box.addView(tvName)
             box.addView(tvNote)
 
-            // البحث عن رابط الكروب ورابط المنشور
             val matchedGroup = groupsByName[groupName]
             var groupUrl = normalizeBrowserUrl(matchedGroup?.url ?: "")
             var postUrl = normalizeBrowserUrl(extractPostUrlFromMessage(message))
@@ -454,34 +470,29 @@ class CampaignDetailsActivity : AppCompatActivity() {
                 postUrl = groupUrl
             }
 
-            // صف أزرار: (عرض الكروب) + (عرض المنشور للعمليات الناجحة)
             if (groupUrl.isNotBlank() || (isSuccess && postUrl.isNotBlank())) {
                 val btnRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                 }
 
                 if (groupUrl.isNotBlank()) {
-                    val btnViewGroup = MaterialButton(
-                        this,
-                        null,
-                        com.google.android.material.R.attr.materialButtonOutlinedStyle
-                    ).apply {
-                        text = "👥 عرض الكروب"
-                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                            if (isSuccess && postUrl.isNotBlank()) marginEnd = 8
-                        }
-                        setOnClickListener { openInSessionBrowser(groupUrl) }
+                    val hasPostBtn = isSuccess && postUrl.isNotBlank()
+                    val btnViewGroup = styledButton(
+                        label = "👥 عرض الكروب",
+                        bgHex = "#0284C7",
+                        endMarginDp = if (hasPostBtn) 8 else 0
+                    ) {
+                        openInSessionBrowser(groupUrl)
                     }
                     btnRow.addView(btnViewGroup)
                 }
 
                 if (isSuccess && postUrl.isNotBlank()) {
-                    val btnViewPost = MaterialButton(this).apply {
-                        text = "📄 عرض المنشور"
-                        setBackgroundColor(ContextCompat.getColor(context, R.color.success))
-                        setTextColor(ContextCompat.getColor(context, R.color.white))
-                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                        setOnClickListener { openInSessionBrowser(postUrl) }
+                    val btnViewPost = styledButton(
+                        label = "📄 عرض المنشور",
+                        bgHex = "#16A34A"
+                    ) {
+                        openInSessionBrowser(postUrl)
                     }
                     btnRow.addView(btnViewPost)
                 }
@@ -499,6 +510,7 @@ class CampaignDetailsActivity : AppCompatActivity() {
     private fun showEditCampaignTabsDialog(camp: CampaignItem) {
         val extra = db.getRowExtraObject("campaigns", camp.id)
         val variantsArr = extra.optJSONArray("variants")
+        var isAnonChecked = extra.optBoolean("anonymous_post", false)
         val postsList = mutableListOf<String>()
         if (variantsArr != null && variantsArr.length() > 0) {
             for (i in 0 until variantsArr.length()) {
@@ -513,7 +525,7 @@ class CampaignDetailsActivity : AppCompatActivity() {
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(36, 22, 36, 12)
+            setPadding(dp(18), dp(14), dp(18), dp(8))
         }
 
         val etTitle = EditText(this).apply {
@@ -527,9 +539,34 @@ class CampaignDetailsActivity : AppCompatActivity() {
             setText(((camp.intervalSeconds / 60).coerceAtLeast(1)).toString())
         }
 
+        val anonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F1F5F9"))
+                cornerRadius = dp(12).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        anonRow.addView(TextView(this).apply {
+            text = "🕵️ النشر كمجهول الهوية (في المجموعات الداعمة)"
+            textSize = 13f
+            setTextColor(Color.parseColor("#0F172A"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val swAnon = SwitchCompat(this).apply {
+            isChecked = isAnonChecked
+            setOnCheckedChangeListener { _, checked -> isAnonChecked = checked }
+        }
+        anonRow.addView(swAnon)
+
         val tabsScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
-            setPadding(0, 12, 0, 8)
+            setPadding(0, dp(10), 0, dp(6))
         }
         val tabsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -539,8 +576,8 @@ class CampaignDetailsActivity : AppCompatActivity() {
         val tvActivePostLabel = TextView(this).apply {
             textSize = 13.5f
             setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(ContextCompat.getColor(context, R.color.primary))
-            setPadding(0, 6, 0, 4)
+            setTextColor(Color.parseColor("#1877F2"))
+            setPadding(0, dp(4), 0, dp(4))
         }
 
         val etPostEditor = EditText(this).apply {
@@ -555,17 +592,23 @@ class CampaignDetailsActivity : AppCompatActivity() {
             tvActivePostLabel.text = "تعديل محتوى: منشور ${selectedTabIndex + 1} من ${postsList.size}"
             for (idx in postsList.indices) {
                 val isSelected = idx == selectedTabIndex
-                val tabBtn = MaterialButton(
-                    this,
-                    null,
-                    if (isSelected) com.google.android.material.R.attr.materialButtonStyle
-                    else com.google.android.material.R.attr.materialButtonOutlinedStyle
-                ).apply {
+                val tabBtn = MaterialButton(this).apply {
                     text = "منشور ${idx + 1}"
+                    textSize = 12f
+                    isAllCaps = false
+                    cornerRadius = dp(12)
+                    insetTop = 0
+                    insetBottom = 0
+                    minHeight = dp(38)
+                    minimumHeight = dp(38)
+                    backgroundTintList = ColorStateList.valueOf(
+                        if (isSelected) Color.parseColor("#1877F2") else Color.parseColor("#E2E8F0")
+                    )
+                    setTextColor(if (isSelected) Color.WHITE else Color.parseColor("#1E293B"))
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginEnd = 8 }
+                        dp(38)
+                    ).apply { marginEnd = dp(8) }
                     setOnClickListener {
                         postsList[selectedTabIndex] = etPostEditor.text.toString()
                         selectedTabIndex = idx
@@ -576,12 +619,21 @@ class CampaignDetailsActivity : AppCompatActivity() {
                 tabsRow.addView(tabBtn)
             }
 
-            val btnAddTab = MaterialButton(
-                this,
-                null,
-                com.google.android.material.R.attr.materialButtonOutlinedStyle
-            ).apply {
+            val btnAddTab = MaterialButton(this).apply {
                 text = "+ منشور"
+                textSize = 12f
+                isAllCaps = false
+                cornerRadius = dp(12)
+                insetTop = 0
+                insetBottom = 0
+                minHeight = dp(38)
+                minimumHeight = dp(38)
+                backgroundTintList = ColorStateList.valueOf(Color.parseColor("#16A34A"))
+                setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    dp(38)
+                )
                 setOnClickListener {
                     postsList[selectedTabIndex] = etPostEditor.text.toString()
                     postsList.add("")
@@ -599,12 +651,13 @@ class CampaignDetailsActivity : AppCompatActivity() {
         container.addView(etTitle)
         container.addView(TextView(this).apply {
             text = "الفاصل الزمني (بالدقائق):"
-            setPadding(0, 10, 0, 0)
+            setPadding(0, dp(10), 0, 0)
         })
         container.addView(etMins)
+        container.addView(anonRow)
         container.addView(TextView(this).apply {
             text = "اختر المنشور المطلوب تعديله:"
-            setPadding(0, 12, 0, 0)
+            setPadding(0, dp(12), 0, 0)
         })
         container.addView(tabsScroll)
         container.addView(tvActivePostLabel)
@@ -627,6 +680,7 @@ class CampaignDetailsActivity : AppCompatActivity() {
                 val updatedVariants = JSONArray()
                 finalPosts.forEach { updatedVariants.put(it) }
                 db.setRowExtraField("campaigns", camp.id, "variants", updatedVariants)
+                db.setRowExtraField("campaigns", camp.id, "anonymous_post", isAnonChecked)
 
                 val cv = ContentValues().apply {
                     put("title", newTitle)
@@ -674,7 +728,6 @@ class CampaignDetailsActivity : AppCompatActivity() {
             val exportDir = File(cacheDir, "exports").apply { mkdirs() }
             val file = File(exportDir, "successful_posts_campaign_${campaignId}.csv")
             FileOutputStream(file).use { fos ->
-                // UTF-8 BOM لفتح العربية بشكل سليم في Excel
                 fos.write(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))
                 val sb = StringBuilder()
                 sb.appendLine("التسلسل,اسم الكروب,رابط المنشور الناجح,الحالة,الحساب / الصفحة")
