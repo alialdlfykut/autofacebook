@@ -4,7 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -35,6 +37,7 @@ import com.autofb.app.core.storage.FbAccountItem
 import com.autofb.app.core.storage.FbGroupItem
 import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.core.storage.SessionManager
+import com.autofb.app.features.accounts.FbLoginActivity
 import com.autofb.app.features.campaigns.CampaignsActivity
 import com.autofb.app.ui.splash.SplashActivity
 import com.google.android.material.button.MaterialButton
@@ -58,6 +61,7 @@ class PublishActivity : AppCompatActivity() {
 
     private var cbAddGroupName: CheckBox? = null
     private var cbAntiSpam: CheckBox? = null
+    private var isAnonymousPostEnabled: Boolean = false
     private var btnTabPost1: MaterialButton? = null
     private var btnTabPost2: MaterialButton? = null
     private var btnTabPost3: MaterialButton? = null
@@ -87,6 +91,8 @@ class PublishActivity : AppCompatActivity() {
                 updatePublishSummary()
             }
         }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -152,7 +158,14 @@ class PublishActivity : AppCompatActivity() {
         btnTabPost3?.setOnClickListener { switchPostVariant(2) }
         updateTabButtonsStyle()
 
+        // إضافة بطاقة تفعيل النشر كمجهول الهوية فوق حاوية الحسابات مباشرة
         val existingContainer = findViewById<LinearLayout?>(R.id.llAccountsSelection)
+        val parentForAnonymous = existingContainer?.parent as? ViewGroup
+        if (parentForAnonymous != null) {
+            val idx = parentForAnonymous.indexOfChild(existingContainer)
+            parentForAnonymous.addView(buildAnonymousPostingCard(), idx)
+        }
+
         if (existingContainer != null) {
             accountsCardsContainer = existingContainer
         } else {
@@ -165,18 +178,77 @@ class PublishActivity : AppCompatActivity() {
             accountsCardsContainer = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
             }
+            targetParent?.addView(buildAnonymousPostingCard())
             targetParent?.addView(accountsCardsContainer)
         }
 
-        findViewById<Button?>(R.id.btnPickMedia)?.setOnClickListener {
-            pickMediaLauncher.launch(arrayOf("image/*", "video/*"))
+        findViewById<Button?>(R.id.btnPickMedia)?.apply {
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#0284C7"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                pickMediaLauncher.launch(arrayOf("image/*", "video/*"))
+            }
         }
 
         btnLaunchRef = findViewById<Button?>(R.id.btnLaunchCampaign)?.apply {
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#16A34A"))
+            setTextColor(Color.WHITE)
             setOnClickListener {
                 startSequentialCampaign()
             }
         }
+    }
+
+    private fun buildAnonymousPostingCard(): CardView {
+        val card = CardView(this).apply {
+            radius = dp(16).toFloat()
+            cardElevation = dp(2).toFloat()
+            useCompatPadding = true
+            setCardBackgroundColor(Color.parseColor("#F8FAFC"))
+        }
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F1F5F9"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+        }
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10)
+            }
+        }
+
+        textCol.addView(TextView(this).apply {
+            text = "🕵️ النشر كمجهول الهوية (Anonymous)"
+            textSize = 14f
+            paint.isFakeBoldText = true
+            setTextColor(Color.parseColor("#0F172A"))
+        })
+
+        textCol.addView(TextView(this).apply {
+            text = "يفعّل النشر كمجهول تلقائياً في المجموعات التي تدعم ذلك، وينشر بالحساب في غيرها"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#475569"))
+            setPadding(0, dp(2), 0, 0)
+        })
+
+        val swAnonymous = createCleanPillSwitch(isAnonymousPostEnabled) { checked ->
+            isAnonymousPostEnabled = checked
+            val msg = if (checked) "✅ تم تفعيل النشر كمجهول الهوية للمجموعات الداعمة" else "تم إيقاف النشر كمجهول الهوية"
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+
+        row.addView(textCol)
+        row.addView(swAnonymous)
+        card.addView(row)
+        return card
     }
 
     private fun switchPostVariant(newIndex: Int) {
@@ -191,11 +263,12 @@ class PublishActivity : AppCompatActivity() {
         val tabs = listOf(btnTabPost1, btnTabPost2, btnTabPost3)
         for ((idx, btn) in tabs.withIndex()) {
             if (btn == null) continue
+            btn.cornerRadius = dp(12)
             if (idx == activeVariantIndex) {
-                btn.setBackgroundColor(Color.parseColor("#1877F2"))
+                btn.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#1877F2"))
                 btn.setTextColor(Color.WHITE)
             } else {
-                btn.setBackgroundColor(Color.parseColor("#E2E8F0"))
+                btn.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#E2E8F0"))
                 btn.setTextColor(Color.parseColor("#1E293B"))
             }
         }
@@ -260,12 +333,18 @@ class PublishActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
 
-            val btnRemove = Button(this).apply {
-                text = "✕ حذف"
+            val btnRemove = MaterialButton(this).apply {
+                text = "🗑️ حذف"
                 textSize = 12f
-                setBackgroundColor(Color.parseColor("#DC2626"))
+                isAllCaps = false
+                cornerRadius = dp(12)
+                insetTop = 0
+                insetBottom = 0
+                minHeight = dp(36)
+                minimumHeight = dp(36)
+                backgroundTintList = ColorStateList.valueOf(Color.parseColor("#DC2626"))
                 setTextColor(Color.WHITE)
-                setPadding(18, 6, 18, 6)
+                setPadding(dp(12), dp(4), dp(12), dp(4))
                 setOnClickListener {
                     selectedMediaUris.removeAt(index)
                     renderSelectedMediaList()
@@ -346,6 +425,11 @@ class PublishActivity : AppCompatActivity() {
 
         for ((index, acc) in accounts.withIndex()) {
             val isFrozenByPlan = index >= maxAcc
+            val shownName = if (FbLoginActivity.isInvalidAccountTitle(acc.name)) {
+                "حساب فيسبوك (${acc.fbUserId})"
+            } else {
+                acc.name
+            }
 
             val card = CardView(this).apply {
                 radius = 20f
@@ -377,7 +461,7 @@ class PublishActivity : AppCompatActivity() {
             }
 
             val tvAccTitle = TextView(this).apply {
-                text = if (isFrozenByPlan) "🔒 ${acc.name}" else "👤 ${acc.name}"
+                text = if (isFrozenByPlan) "🔒 $shownName" else "👤 $shownName"
                 textSize = 15f
                 setTextColor(Color.parseColor("#0F172A"))
                 paint.isFakeBoldText = true
@@ -523,9 +607,14 @@ class PublishActivity : AppCompatActivity() {
         val arr = JSONArray()
         var seq = 1
         for (account in readyAccounts) {
+            val cleanAccName = if (FbLoginActivity.isInvalidAccountTitle(account.name)) {
+                "حساب فيسبوك (${account.fbUserId})"
+            } else {
+                account.name
+            }
             val identities = mutableListOf<Pair<String, String>>()
             if (account.publishPersonal) {
-                identities.add("الحساب الشخصي (${account.name})" to "")
+                identities.add("الحساب الشخصي ($cleanAccName)" to "")
             }
             if (allowPages) {
                 for (page in account.pages.filter { it.isEnabled }) {
@@ -539,7 +628,7 @@ class PublishActivity : AppCompatActivity() {
                             put("task_id", "t_${System.currentTimeMillis()}_${seq++}_${grp.groupId}")
                             put("account_id", account.id)
                             put("fb_user_id", account.fbUserId)
-                            put("account_name", account.name)
+                            put("account_name", cleanAccName)
                             put("identity_label", label)
                             put("page_id", pid)
                             put("group_id", grp.groupId)
@@ -635,6 +724,7 @@ class PublishActivity : AppCompatActivity() {
                     put("remaining_tasks", initialTasks)
                     put("add_group_name", cbAddGroupName?.isChecked ?: false)
                     put("anti_spam", cbAntiSpam?.isChecked ?: true)
+                    put("anonymous_post", isAnonymousPostEnabled)
                     val variantsJson = JSONArray()
                     postVariants.filter { it.trim().isNotEmpty() }.forEach { variantsJson.put(it.trim()) }
                     put("variants", variantsJson)
