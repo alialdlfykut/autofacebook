@@ -38,11 +38,22 @@ class AccountsActivity : AppCompatActivity() {
     private lateinit var tvSubscriptionCard: TextView
     private lateinit var tvCounter: TextView
     private lateinit var btnAddAccount: MaterialButton
+    private var pendingRefreshAccount: FbAccountItem? = null
 
     private val loginLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
             if (res.resultCode == Activity.RESULT_OK) {
+                pendingRefreshAccount = null
                 renderAccountsList()
+            } else if (res.resultCode == FbLoginActivity.RESULT_SESSION_EXPIRED) {
+                val expiredAcc = pendingRefreshAccount
+                pendingRefreshAccount = null
+                renderAccountsList()
+                if (expiredAcc != null) {
+                    onAddAccountClicked(expiredAcc)
+                }
+            } else {
+                pendingRefreshAccount = null
             }
         }
 
@@ -134,7 +145,6 @@ class AccountsActivity : AppCompatActivity() {
             root.orientation = LinearLayout.VERTICAL
             root.setPadding(dp(14), dp(14), dp(14), dp(14))
 
-            // بطاقة تفاصيل الاشتراك والتنبيه الصريح أعلى الشاشة
             val policyCard = CardView(this).apply {
                 radius = dp(16).toFloat()
                 cardElevation = dp(3).toFloat()
@@ -149,7 +159,6 @@ class AccountsActivity : AppCompatActivity() {
             policyCard.addView(tvSubscriptionCard)
             root.addView(policyCard)
 
-            // شريط العنوان وزر إضافة حساب بتصميم متناسق وغير مقصوص
             val headerCard = CardView(this).apply {
                 radius = dp(16).toFloat()
                 cardElevation = dp(2).toFloat()
@@ -227,6 +236,21 @@ class AccountsActivity : AppCompatActivity() {
             putExtra("target_url", "https://m.facebook.com/")
         }
         startActivity(intent)
+    }
+
+    private fun onRefreshAccountClicked(account: FbAccountItem) {
+        if (account.cookies.isBlank()) {
+            onAddAccountClicked(account)
+            return
+        }
+        pendingRefreshAccount = account
+        val intent = Intent(this, FbLoginActivity::class.java).apply {
+            putExtra(FbLoginActivity.EXTRA_MODE, "refresh_account")
+            putExtra(FbLoginActivity.EXTRA_RAW_COOKIES, account.cookies)
+            putExtra(FbLoginActivity.EXTRA_ACCOUNT_ID, account.id)
+            putExtra(FbLoginActivity.EXTRA_NOTE, account.note)
+        }
+        loginLauncher.launch(intent)
     }
 
     private fun showManagePagesDialog(account: FbAccountItem) {
@@ -487,7 +511,6 @@ class AccountsActivity : AppCompatActivity() {
                 setPadding(dp(16), dp(14), dp(16), dp(14))
             }
 
-            // السطر الأول: اسم الحساب الحقيقي + الحالة
             val topRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -521,7 +544,6 @@ class AccountsActivity : AppCompatActivity() {
             topRow.addView(tvStatus)
             body.addView(topRow)
 
-            // السطر الثاني: الملاحظة / التسمية
             val tvNote = TextView(this).apply {
                 text = if (acc.note.isNotEmpty()) "📝 ${acc.note}" else "📝 بدون ملاحظة (اضغط ملاحظة لإضافة وصف)"
                 textSize = 13f
@@ -548,7 +570,6 @@ class AccountsActivity : AppCompatActivity() {
                 body.addView(tvErr)
             }
 
-            // السطر الثالث: صندوق الصفحات المرتبطة المرتب باحترافية
             val pagesBox = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -593,7 +614,6 @@ class AccountsActivity : AppCompatActivity() {
             }
             body.addView(pagesBox)
 
-            // الصف الأول من الأزرار المتساوية: (🌐 تصفح الحساب) + (🔄 تحديث)
             val actionsRow1 = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
@@ -616,14 +636,13 @@ class AccountsActivity : AppCompatActivity() {
                 bgHex = if (acc.status == "needs_update") "#EA580C" else "#0284C7",
                 enabled = !isFrozenByPlan
             ) {
-                onAddAccountClicked(acc)
+                onRefreshAccountClicked(acc)
             }
 
             actionsRow1.addView(btnBrowse)
             actionsRow1.addView(btnUpdate)
             body.addView(actionsRow1)
 
-            // الصف الثاني من الأزرار المتساوية: (🚩 الصفحات) + (✏️ ملاحظة) + (🗑️ حذف بالأحمر)
             val actionsRow2 = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
