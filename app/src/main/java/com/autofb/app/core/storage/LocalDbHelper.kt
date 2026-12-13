@@ -52,7 +52,7 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     companion object {
         private const val DB_NAME = "autofb_local.db"
-        private const val DB_VERSION = 5
+        private const val DB_VERSION = 8
 
         @Volatile
         private var instance: LocalDbHelper? = null
@@ -130,6 +130,9 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // القادمون من النسخ الأحدث: جداولهم بأعمدة مختلفة، نعيد إنشاءها (الحسابات والكروبات تبقى)
+        dropIfMissingColumn(db, "campaigns", "success_count")
+        dropIfMissingColumn(db, "account_pages", "account_id")
         onCreate(db)
         migrateLegacyAccountsIfNeeded(db)
         migrateLegacyGroupsIfNeeded(db)
@@ -141,6 +144,11 @@ class LocalDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             migrateLegacyAccountsIfNeeded(db)
             migrateLegacyGroupsIfNeeded(db)
         }
+    }
+
+    private fun dropIfMissingColumn(db: SQLiteDatabase, table: String, column: String) {
+        val cols = getColumnNames(db, table)
+        if (cols.isNotEmpty() && column !in cols) db.execSQL("DROP TABLE $table")
     }
 
     private fun getColumnNames(db: SQLiteDatabase, tableName: String): Set<String> {
