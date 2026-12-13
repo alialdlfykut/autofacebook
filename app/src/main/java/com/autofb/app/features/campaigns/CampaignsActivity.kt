@@ -191,8 +191,11 @@ class CampaignsActivity : AppCompatActivity() {
             else -> camp.status
         }
 
-        val remainingCount = getRemainingCount(camp)
-        val mins = (camp.intervalSeconds / 60).coerceAtLeast(1)
+        val extra = db.getRowExtraObject("campaigns", camp.id)
+        val remainingCount = extra.optJSONArray("remaining_tasks")?.length() ?: 0
+        val minMins = ((extra.optInt("interval_min_sec", camp.intervalSeconds)) / 60).coerceAtLeast(1)
+        val maxMins = ((extra.optInt("interval_max_sec", camp.intervalSeconds)) / 60).coerceAtLeast(minMins)
+        val intervalLabel = if (maxMins > minMins) "$minMins–$maxMins د" else "$minMins د"
 
         val tvTitle = TextView(this).apply {
             text = "${camp.title}  —  $statusBadge"
@@ -203,14 +206,13 @@ class CampaignsActivity : AppCompatActivity() {
         }
 
         val tvStats = TextView(this).apply {
-            text = "نجاح: ${camp.successCount} ✅  |  فشل: ${camp.failCount} ❌  |  المتبقي بالطابور: $remainingCount  |  الفاصل: $mins د"
+            text = "نجاح: ${camp.successCount} ✅  |  فشل: ${camp.failCount} ❌  |  المتبقي بالطابور: $remainingCount  |  الفاصل: $intervalLabel"
             textSize = 13f
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             setPadding(0, dp(6), 0, dp(12))
             setOnClickListener { openCampaignDetails(camp) }
         }
 
-        // صف التحكم 1: (إيقاف مؤقت / تشغيل) + (إيقاف نهائي بالأحمر)
         val controlRow1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, dp(8))
@@ -261,7 +263,6 @@ class CampaignsActivity : AppCompatActivity() {
             renderCampaigns()
         })
 
-        // صف التحكم 2: (تعديل الحملة) + (حذف الحملة بالأحمر)
         val controlRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, dp(8))
@@ -290,7 +291,6 @@ class CampaignsActivity : AppCompatActivity() {
                 .show()
         })
 
-        // زر الدخول لتفاصيل الحملة والطابور المتبقي
         val btnLogs = MaterialButton(this).apply {
             text = "📋 تفاصيل الحملة والكروبات المتبقية ($remainingCount متبقي)"
             textSize = 13f
@@ -322,6 +322,9 @@ class CampaignsActivity : AppCompatActivity() {
         val extra = db.getRowExtraObject("campaigns", camp.id)
         val variantsArr = extra.optJSONArray("variants")
         var isAnonChecked = extra.optBoolean("anonymous_post", false)
+        val curMinMins = ((extra.optInt("interval_min_sec", camp.intervalSeconds)) / 60).coerceAtLeast(1)
+        val curMaxMins = ((extra.optInt("interval_max_sec", camp.intervalSeconds)) / 60).coerceAtLeast(curMinMins)
+
         val postsList = mutableListOf<String>()
         if (variantsArr != null && variantsArr.length() > 0) {
             for (i in 0 until variantsArr.length()) {
@@ -343,11 +346,32 @@ class CampaignsActivity : AppCompatActivity() {
             hint = "عنوان الحملة"
             setText(camp.title)
         }
-        val etMins = EditText(this).apply {
-            hint = "الفاصل الزمني بين المنشورات (بالدقائق)"
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            setText(((camp.intervalSeconds / 60).coerceAtLeast(1)).toString())
+
+        val intervalRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
         }
+
+        val etMinsMin = EditText(this).apply {
+            hint = "من (دقيقة)"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(curMinMins.toString())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+
+        val etMinsMax = EditText(this).apply {
+            hint = "إلى (دقيقة)"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(curMaxMins.toString())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        intervalRow.addView(etMinsMin)
+        intervalRow.addView(etMinsMax)
 
         val anonRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -460,10 +484,10 @@ class CampaignsActivity : AppCompatActivity() {
         box.addView(TextView(this).apply { text = "عنوان الحملة:" })
         box.addView(etTitle)
         box.addView(TextView(this).apply {
-            text = "الفاصل الزمني (بالدقائق):"
+            text = "الفاصل الزمني العشوائي بين المنشورات (من - إلى دقيقة):"
             setPadding(0, dp(10), 0, 0)
         })
-        box.addView(etMins)
+        box.addView(intervalRow)
         box.addView(anonRow)
         box.addView(TextView(this).apply {
             text = "تبويبات المنشورات (${postsList.size}):"
@@ -484,18 +508,22 @@ class CampaignsActivity : AppCompatActivity() {
                 val finalPosts = cleanedPosts.ifEmpty { listOf(camp.postText) }
 
                 val newTitle = etTitle.text.toString().trim().ifEmpty { camp.title }
-                val newMins = etMins.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 1
-                val newSec = (newMins * 60).coerceAtLeast(15)
+                val rMin = etMinsMin.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 1
+                val rMax = etMinsMax.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: rMin
+                val newMinSec = (minOf(rMin, rMax) * 60).coerceAtLeast(15)
+                val newMaxSec = (maxOf(rMin, rMax) * 60).coerceAtLeast(newMinSec)
 
                 val updatedVariants = JSONArray()
                 finalPosts.forEach { updatedVariants.put(it) }
                 db.setRowExtraField("campaigns", camp.id, "variants", updatedVariants)
                 db.setRowExtraField("campaigns", camp.id, "anonymous_post", isAnonChecked)
+                db.setRowExtraField("campaigns", camp.id, "interval_min_sec", newMinSec)
+                db.setRowExtraField("campaigns", camp.id, "interval_max_sec", newMaxSec)
 
                 val cv = ContentValues().apply {
                     put("title", newTitle)
                     put("post_text", finalPosts.first())
-                    put("interval_seconds", newSec)
+                    put("interval_seconds", newMinSec)
                 }
                 db.writableDatabase.update("campaigns", cv, "id = ?", arrayOf(camp.id.toString()))
                 Toast.makeText(this, "✅ تم تحديث الحملة وجميع المنشورات (${finalPosts.size})", Toast.LENGTH_SHORT).show()
