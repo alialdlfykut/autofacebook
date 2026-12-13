@@ -51,8 +51,6 @@ class PublishForegroundService : Service() {
 
         private const val CHANNEL_ID = "autofb_publish_channel"
         private const val NOTIF_ID = 4041
-        private const val MOBILE_UA =
-            "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -217,6 +215,17 @@ class PublishForegroundService : Service() {
         }
     }
 
+    private fun computeNextRandomDelaySec(campaignId: Long, baseIntervalSec: Int): Int {
+        val extra = db.getRowExtraObject("campaigns", campaignId)
+        val minSec = extra.optInt("interval_min_sec", baseIntervalSec).coerceAtLeast(10)
+        val maxSec = extra.optInt("interval_max_sec", minSec).coerceAtLeast(minSec)
+        return if (maxSec > minSec) {
+            (minSec..maxSec).random()
+        } else {
+            minSec
+        }
+    }
+
     private suspend fun runSequentialQueue(
         campaignId: Long,
         fallbackPostText: String,
@@ -294,7 +303,7 @@ class PublishForegroundService : Service() {
                 }
 
                 val basePostText = liveCamp.postText.ifBlank { activePostText }
-                val currentIntervalSec = liveCamp.intervalSeconds.coerceAtLeast(10)
+                val baseIntervalSec = liveCamp.intervalSeconds.coerceAtLeast(10)
 
                 remainingTasks = withContext(Dispatchers.IO) {
                     readRemainingTasksFromDb(campaignId)
@@ -360,8 +369,8 @@ class PublishForegroundService : Service() {
                 if (currentOpenedAccountId != account.id) {
                     if (currentOpenedAccountId != -1L) {
                         closeAndWipeSession()
-                        updateNotification("تبريد 10 ثوانٍ قبل فتح الحساب التالي ($cleanAccName)...")
-                        delay(10_000L)
+                        updateNotification("تبريد 8 ثوانٍ قبل فتح الحساب التالي ($cleanAccName)...")
+                        delay(8_000L)
                     }
                     updateNotification("فتح جلسة الحساب: $cleanAccName (متبقي ${remainingTasks.size} مهام)")
                     openIsolatedSession(account)
@@ -413,8 +422,11 @@ class PublishForegroundService : Service() {
                             readRemainingTasksFromDb(campaignId).isNotEmpty()
                         }
                         if (hasMore) {
-                            updateNotification("✅ نجح النشر في (${task.groupName}) — انتظار ${currentIntervalSec} ثانية...")
-                            delay(currentIntervalSec * 1000L)
+                            val waitSec = withContext(Dispatchers.IO) {
+                                computeNextRandomDelaySec(campaignId, baseIntervalSec)
+                            }
+                            updateNotification("✅ نجح في (${task.groupName}) — انتظار عشوائي ${waitSec} ثانية...")
+                            delay(waitSec * 1000L)
                         }
                     }
 
@@ -625,11 +637,10 @@ class PublishForegroundService : Service() {
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                userAgentString = MOBILE_UA
             }
         }
         hiddenWebView?.let { cm.setAcceptThirdPartyCookies(it, true) }
-        delay(1500L)
+        delay(1200L)
     }
 
     private suspend fun closeAndWipeSession() {
@@ -660,7 +671,7 @@ class PublishForegroundService : Service() {
         val wv = hiddenWebView ?: return PostOutcome.AccountFatalError("تعذر تهيئة متصفح الجلسة")
         val targetMobileUrl = toMobileGroupUrl(task.groupUrl, task.groupId)
 
-        val pageResult = withTimeoutOrNull(45_000L) {
+        val pageResult = withTimeoutOrNull(50_000L) {
             val deferred = CompletableDeferred<PostOutcome>()
             var startedPosting = false
             val mainH = Handler(Looper.getMainLooper())
@@ -670,6 +681,7 @@ class PublishForegroundService : Service() {
                 view.evaluateJavascript(
                     """
                     (function() {
+                        window.scrollTo(0, 0);
                         var bodyTxt = (document.body.innerText || '').toLowerCase();
                         if (bodyTxt.indexOf('تم حظرك') !== -1 || bodyTxt.indexOf('you\'re temporarily blocked') !== -1 ||
                             bodyTxt.indexOf('account has been locked') !== -1 || bodyTxt.indexOf('تم قفل حسابك') !== -1) {
@@ -681,9 +693,9 @@ class PublishForegroundService : Service() {
 
                         var phrases = [
                             'اكتب شيئاً', 'اكتب شيئا', 'اكتب شيء',
-                            'بم تفكر', 'إنشاء منشور', 'انشاء منشور',
+                            'مشاركة فكرة', 'بم تفكر', 'إنشاء منشور', 'انشاء منشور',
                             'بدء مناقشة', 'انشر شيئاً', 'اكتب منشوراً',
-                            'write something', 'create a public post',
+                            'write something', 'share a thought', 'create a public post',
                             'start discussion', 'post something', 'what\'s on your mind'
                         ];
 
@@ -692,7 +704,7 @@ class PublishForegroundService : Service() {
                             var el = nodes[i];
                             var txt = (el.innerText || '').trim().toLowerCase();
                             var aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
-                            if (txt.length > 80 && aria.length > 80) continue;
+                            if (txt.length > 90 && aria.length > 90) continue;
                             for (var p = 0; p < phrases.length; p++) {
                                 if ((txt && txt.indexOf(phrases[p]) !== -1) || (aria && aria.indexOf(phrases[p]) !== -1)) {
                                     el.click();
@@ -715,7 +727,7 @@ class PublishForegroundService : Service() {
                             onOpened()
                         }
                         else -> {
-                            if (attempt < 5) {
+                            if (attempt < 6) {
                                 mainH.postDelayed({
                                     tryOpenComposerWithRetry(view, attempt + 1, onOpened)
                                 }, 1500L)
@@ -745,10 +757,8 @@ class PublishForegroundService : Service() {
                         startedPosting = true
                         val escapedText = JSONObject.quote(postText)
 
-                        // الخطوة 1: فتح صندوق الكتابة بمرونة مع إعادة المحاولة
                         mainH.postDelayed({
                             tryOpenComposerWithRetry(view, 0) {
-                                // الخطوة 2: تفعيل النشر كمجهول الهوية إن كان مطلوباً ومدعوماً في الكروب
                                 mainH.postDelayed({
                                     val anonJs = if (useAnonymous) {
                                         """
@@ -777,12 +787,10 @@ class PublishForegroundService : Service() {
                                         val anonStatus = anonRes?.trim('"') ?: ""
                                         val wasAnonEnabled = anonStatus == "ANON_ENABLED"
 
-                                        // الخطوة 3: تأكيد نافذة مجهول الهوية إن ظهرت + إدخال النص بمرونة
                                         mainH.postDelayed({
                                             view.evaluateJavascript(
                                                 """
                                                 (function() {
-                                                    // الضغط على زر تأكيد النشر كمجهول (متابعة / Continue) إن ظهر
                                                     var confirmBtns = Array.from(document.querySelectorAll('[role="dialog"] [role="button"], button'));
                                                     for (var c = 0; c < confirmBtns.length; c++) {
                                                         var ct = (confirmBtns[c].innerText || confirmBtns[c].getAttribute('aria-label') || '').trim();
@@ -820,7 +828,6 @@ class PublishForegroundService : Service() {
                                                     return@evaluateJavascript
                                                 }
 
-                                                // الخطوة 4: الضغط على زر «تم» إن وجد في محرر الموبايل ثم زر «نشر / Post»
                                                 mainH.postDelayed({
                                                     view.evaluateJavascript(
                                                         """
