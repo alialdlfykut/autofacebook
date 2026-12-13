@@ -22,6 +22,7 @@ import com.autofb.app.core.storage.CampaignItem
 import com.autofb.app.core.storage.FbAccountItem
 import com.autofb.app.core.storage.LocalDbHelper
 import com.autofb.app.core.storage.SessionManager
+import com.autofb.app.features.accounts.FbLoginActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -50,8 +51,8 @@ class PublishForegroundService : Service() {
 
         private const val CHANNEL_ID = "autofb_publish_channel"
         private const val NOTIF_ID = 4041
-        private const val DESKTOP_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        private const val MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -103,7 +104,7 @@ class PublishForegroundService : Service() {
     }
 
     private sealed class PostOutcome {
-        data class Success(val postUrl: String, val pendingApproval: Boolean) : PostOutcome()
+        data class Success(val postUrl: String, val pendingApproval: Boolean, val postedAnonymously: Boolean) : PostOutcome()
         data class AccountFatalError(val reason: String) : PostOutcome()
         data class GroupMinorError(val reason: String) : PostOutcome()
     }
@@ -187,6 +188,7 @@ class PublishForegroundService : Service() {
     private fun resolvePostTextForTask(campaignId: Long, fallbackPostText: String, task: QueueTaskItem, stepCounter: Int): String {
         val extra = db.getRowExtraObject("campaigns", campaignId)
         val variantsArr = extra.optJSONArray("variants")
+        var chosen = fallbackPostText
         if (variantsArr != null && variantsArr.length() > 0) {
             val validList = mutableListOf<String>()
             for (i in 0 until variantsArr.length()) {
@@ -194,13 +196,25 @@ class PublishForegroundService : Service() {
                 if (t.isNotEmpty()) validList.add(t)
             }
             if (validList.isNotEmpty()) {
-                if (task.variantIndex in validList.indices) {
-                    return validList[task.variantIndex]
+                chosen = if (task.variantIndex in validList.indices) {
+                    validList[task.variantIndex]
+                } else {
+                    validList[stepCounter % validList.size]
                 }
-                return validList[stepCounter % validList.size]
             }
         }
-        return fallbackPostText
+        val addGroupName = extra.optBoolean("add_group_name", false)
+        val antiSpam = extra.optBoolean("anti_spam", false)
+        return buildString {
+            if (addGroupName && task.groupName.isNotBlank()) {
+                append(task.groupName.trim()).append("\n\n")
+            }
+            append(chosen.trim())
+            if (antiSpam) {
+                val codeTag = (1000..9999).random()
+                append("\n\n#$codeTag")
+            }
+        }
     }
 
     private suspend fun runSequentialQueue(
@@ -291,8 +305,10 @@ class PublishForegroundService : Service() {
                 }
 
                 val task = remainingTasks.first()
-                val currentPostText = withContext(Dispatchers.IO) {
-                    resolvePostTextForTask(campaignId, basePostText, task, stepIndex++)
+                val (currentPostText, useAnonymous) = withContext(Dispatchers.IO) {
+                    val txt = resolvePostTextForTask(campaignId, basePostText, task, stepIndex++)
+                    val anon = db.getRowExtraObject("campaigns", campaignId).optBoolean("anonymous_post", false)
+                    txt to anon
                 }
 
                 if (System.currentTimeMillis() - lastServerCheckAtMs > 180_000L) {
@@ -335,41 +351,48 @@ class PublishForegroundService : Service() {
                     continue
                 }
 
+                val cleanAccName = if (FbLoginActivity.isInvalidAccountTitle(account.name)) {
+                    "حساب فيسبوك (${account.fbUserId})"
+                } else {
+                    account.name
+                }
+
                 if (currentOpenedAccountId != account.id) {
                     if (currentOpenedAccountId != -1L) {
                         closeAndWipeSession()
-                        updateNotification("تبريد 10 ثوانٍ قبل فتح الحساب التالي (${account.name})...")
+                        updateNotification("تبريد 10 ثوانٍ قبل فتح الحساب التالي ($cleanAccName)...")
                         delay(10_000L)
                     }
-                    updateNotification("فتح جلسة الحساب: ${account.name} (متبقي ${remainingTasks.size} مهام)")
+                    updateNotification("فتح جلسة الحساب: $cleanAccName (متبقي ${remainingTasks.size} مهام)")
                     openIsolatedSession(account)
                     currentOpenedAccountId = account.id
                 }
 
-                updateNotification("${account.name} ➔ ${task.groupName} (متبقي ${remainingTasks.size})")
-                val outcome = publishSinglePost(account, task, currentPostText)
+                updateNotification("$cleanAccName ➔ ${task.groupName} (متبقي ${remainingTasks.size})")
+                val outcome = publishSinglePost(account, task, currentPostText, useAnonymous)
 
                 withContext(Dispatchers.IO) {
                     removeTaskFromQueue(campaignId, task.taskId)
                 }
 
-                val normalizedGroupUrl = normalizeFacebookUrl(
+                val normalizedGroupUrl = normalizeBrowserUrl(
                     if (task.groupUrl.startsWith("http")) task.groupUrl else "https://www.facebook.com/groups/${task.groupId}/"
                 )
 
                 when (outcome) {
                     is PostOutcome.Success -> {
                         successTotal++
-                        val finalPostUrl = normalizeFacebookUrl(outcome.postUrl.ifBlank { normalizedGroupUrl })
+                        val finalPostUrl = normalizeBrowserUrl(outcome.postUrl.ifBlank { normalizedGroupUrl })
+                        val anonNote = if (outcome.postedAnonymously) " (كمجهول الهوية 🕵️)" else ""
                         val statusMsg = if (outcome.pendingApproval) {
-                            "تم إرسال المنشور وبانتظار موافقة الأدمن\nالرابط: $finalPostUrl"
+                            "تم إرسال المنشور$anonNote وبانتظار موافقة الأدمن\nالرابط: $finalPostUrl"
                         } else {
-                            "تم النشر بنجاح\nالرابط: $finalPostUrl"
+                            "تم النشر بنجاح$anonNote\nالرابط: $finalPostUrl"
                         }
                         withContext(Dispatchers.IO) {
                             db.addPublishLog(
                                 campaignId,
-                                account.name,
+                                cleanAccName,
                                 task.identityLabel,
                                 task.groupName,
                                 "success",
@@ -381,7 +404,7 @@ class PublishForegroundService : Service() {
                                 groupUrl = normalizedGroupUrl,
                                 postUrl = finalPostUrl,
                                 pendingApproval = outcome.pendingApproval,
-                                accountName = account.name,
+                                accountName = cleanAccName,
                                 identityName = task.identityLabel
                             )
                             db.updateCampaignProgress(campaignId, "running", successTotal, failTotal)
@@ -400,7 +423,7 @@ class PublishForegroundService : Service() {
                         withContext(Dispatchers.IO) {
                             db.addPublishLog(
                                 campaignId,
-                                account.name,
+                                cleanAccName,
                                 task.identityLabel,
                                 task.groupName,
                                 "failed",
@@ -418,7 +441,7 @@ class PublishForegroundService : Service() {
                             removeAccountTasksFromQueue(campaignId, account.id)
                             db.addPublishLog(
                                 campaignId,
-                                account.name,
+                                cleanAccName,
                                 task.identityLabel,
                                 task.groupName,
                                 "account_stopped",
@@ -428,7 +451,7 @@ class PublishForegroundService : Service() {
                         }
                         closeAndWipeSession()
                         currentOpenedAccountId = -1L
-                        updateNotification("⚠️ توقف (${account.name}) — جاري الانتقال للحساب التالي")
+                        updateNotification("⚠️ توقف ($cleanAccName) — جاري الانتقال للحساب التالي")
                         delay(3000L)
                     }
                 }
@@ -458,11 +481,20 @@ class PublishForegroundService : Service() {
         }
     }
 
-    private fun normalizeFacebookUrl(raw: String): String {
+    private fun normalizeBrowserUrl(raw: String): String {
         return raw
             .replace("mbasic.facebook.com", "www.facebook.com")
             .replace("m.facebook.com", "www.facebook.com")
             .trim()
+    }
+
+    private fun toMobileGroupUrl(raw: String, groupId: String): String {
+        if (raw.startsWith("http")) {
+            return raw
+                .replace("www.facebook.com", "m.facebook.com")
+                .replace("mbasic.facebook.com", "m.facebook.com")
+        }
+        return "https://m.facebook.com/groups/$groupId/"
     }
 
     private fun saveSuccessLinkEntry(
@@ -506,9 +538,14 @@ class PublishForegroundService : Service() {
         val built = mutableListOf<QueueTaskItem>()
         var seq = 1
         for (account in accountsQueue) {
+            val cleanAccName = if (FbLoginActivity.isInvalidAccountTitle(account.name)) {
+                "حساب فيسبوك (${account.fbUserId})"
+            } else {
+                account.name
+            }
             val identities = mutableListOf<Pair<String, String>>()
             if (account.publishPersonal) {
-                identities.add("الحساب الشخصي (${account.name})" to "")
+                identities.add("الحساب الشخصي ($cleanAccName)" to "")
             }
             if (allowPages) {
                 for (page in account.pages.filter { it.isEnabled }) {
@@ -522,7 +559,7 @@ class PublishForegroundService : Service() {
                             taskId = "t_${campaignId}_${seq++}_${grp.groupId}",
                             accountId = account.id,
                             fbUserId = account.fbUserId,
-                            accountName = account.name,
+                            accountName = cleanAccName,
                             identityLabel = label,
                             pageId = pid,
                             groupId = grp.groupId,
@@ -588,7 +625,7 @@ class PublishForegroundService : Service() {
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                userAgentString = DESKTOP_UA
+                userAgentString = MOBILE_UA
             }
         }
         hiddenWebView?.let { cm.setAcceptThirdPartyCookies(it, true) }
@@ -617,18 +654,80 @@ class PublishForegroundService : Service() {
     private suspend fun publishSinglePost(
         account: FbAccountItem,
         task: QueueTaskItem,
-        postText: String
+        postText: String,
+        useAnonymous: Boolean
     ): PostOutcome {
         val wv = hiddenWebView ?: return PostOutcome.AccountFatalError("تعذر تهيئة متصفح الجلسة")
-        val targetUrl = if (task.groupUrl.startsWith("http")) {
-            normalizeFacebookUrl(task.groupUrl)
-        } else {
-            "https://www.facebook.com/groups/${task.groupId}/"
-        }
+        val targetMobileUrl = toMobileGroupUrl(task.groupUrl, task.groupId)
 
-        val pageResult = withTimeoutOrNull(38_000L) {
+        val pageResult = withTimeoutOrNull(45_000L) {
             val deferred = CompletableDeferred<PostOutcome>()
             var startedPosting = false
+            val mainH = Handler(Looper.getMainLooper())
+
+            fun tryOpenComposerWithRetry(view: WebView?, attempt: Int, onOpened: () -> Unit) {
+                if (deferred.isCompleted || view == null) return
+                view.evaluateJavascript(
+                    """
+                    (function() {
+                        var bodyTxt = (document.body.innerText || '').toLowerCase();
+                        if (bodyTxt.indexOf('تم حظرك') !== -1 || bodyTxt.indexOf('you\'re temporarily blocked') !== -1 ||
+                            bodyTxt.indexOf('account has been locked') !== -1 || bodyTxt.indexOf('تم قفل حسابك') !== -1) {
+                            return 'FATAL_BAN';
+                        }
+
+                        var existingBox = document.querySelector('[role="textbox"][contenteditable="true"], textarea[name="xc_message"], textarea');
+                        if (existingBox && existingBox.offsetParent !== null) return 'ALREADY_OPEN';
+
+                        var phrases = [
+                            'اكتب شيئاً', 'اكتب شيئا', 'اكتب شيء',
+                            'بم تفكر', 'إنشاء منشور', 'انشاء منشور',
+                            'بدء مناقشة', 'انشر شيئاً', 'اكتب منشوراً',
+                            'write something', 'create a public post',
+                            'start discussion', 'post something', 'what\'s on your mind'
+                        ];
+
+                        var nodes = Array.from(document.querySelectorAll('[role="button"], button, a, div[tabindex="0"], span, div'));
+                        for (var i = 0; i < nodes.length; i++) {
+                            var el = nodes[i];
+                            var txt = (el.innerText || '').trim().toLowerCase();
+                            var aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
+                            if (txt.length > 80 && aria.length > 80) continue;
+                            for (var p = 0; p < phrases.length; p++) {
+                                if ((txt && txt.indexOf(phrases[p]) !== -1) || (aria && aria.indexOf(phrases[p]) !== -1)) {
+                                    el.click();
+                                    return 'OPENED_COMPOSER';
+                                }
+                            }
+                        }
+                        return 'NOT_YET';
+                    })();
+                    """.trimIndent()
+                ) { raw ->
+                    val res = raw?.trim('"') ?: ""
+                    when (res) {
+                        "FATAL_BAN" -> {
+                            if (!deferred.isCompleted) {
+                                deferred.complete(PostOutcome.AccountFatalError("تم رصد حظر أو تقييد نشر على الحساب"))
+                            }
+                        }
+                        "OPENED_COMPOSER", "ALREADY_OPEN" -> {
+                            onOpened()
+                        }
+                        else -> {
+                            if (attempt < 5) {
+                                mainH.postDelayed({
+                                    tryOpenComposerWithRetry(view, attempt + 1, onOpened)
+                                }, 1500L)
+                            } else if (!deferred.isCompleted) {
+                                deferred.complete(
+                                    PostOutcome.GroupMinorError("صندوق النشر غير متاح في هذا الكروب (قد يتطلب انضماماً أو موافقة)")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
             wv.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -646,166 +745,183 @@ class PublishForegroundService : Service() {
                         startedPosting = true
                         val escapedText = JSONObject.quote(postText)
 
-                        Handler(Looper.getMainLooper()).postDelayed({
-                            view?.evaluateJavascript(
-                                """
-                                (function() {
-                                    var bodyTxt = (document.body.innerText || '').toLowerCase();
-                                    if (bodyTxt.indexOf('تم حظرك') !== -1 || bodyTxt.indexOf('you\'re temporarily blocked') !== -1 ||
-                                        bodyTxt.indexOf('account has been locked') !== -1 || bodyTxt.indexOf('تم قفل حسابك') !== -1) {
-                                        return 'FATAL_BAN';
-                                    }
-                                    var triggers = Array.from(document.querySelectorAll('[role="button"], span, div'));
-                                    for (var i = 0; i < triggers.length; i++) {
-                                        var txt = (triggers[i].innerText || '').trim();
-                                        if (txt === 'اكتب شيئاً...' || txt === 'اكتب شيئا...' || txt === 'بم تفكر؟' ||
-                                            txt === 'Write something...' || txt.indexOf('Create a public post') !== -1 ||
-                                            txt.indexOf('إنشاء منشور') !== -1) {
-                                            triggers[i].click();
-                                            return 'OPENED_COMPOSER';
-                                        }
-                                    }
-                                    var existingBox = document.querySelector('[role="textbox"][contenteditable="true"], textarea[name="xc_message"]');
-                                    if (existingBox) return 'ALREADY_OPEN';
-                                    return 'NO_TRIGGER';
-                                })();
-                                """.trimIndent()
-                            ) { openRes ->
-                                val cleanOpen = openRes?.trim('"') ?: ""
-                                if (cleanOpen == "FATAL_BAN") {
-                                    if (!deferred.isCompleted) {
-                                        deferred.complete(PostOutcome.AccountFatalError("تم رصد حظر أو تقييد نشر على الحساب"))
-                                    }
-                                    return@evaluateJavascript
-                                }
-                                if (cleanOpen == "NO_TRIGGER") {
-                                    if (!deferred.isCompleted) {
-                                        deferred.complete(PostOutcome.GroupMinorError("صندوق النشر غير متاح في هذا الكروب (قد يتطلب انضماماً أو موافقة)"))
-                                    }
-                                    return@evaluateJavascript
-                                }
-
-                                Handler(Looper.getMainLooper()).postDelayed({
-                                    view.evaluateJavascript(
+                        // الخطوة 1: فتح صندوق الكتابة بمرونة مع إعادة المحاولة
+                        mainH.postDelayed({
+                            tryOpenComposerWithRetry(view, 0) {
+                                // الخطوة 2: تفعيل النشر كمجهول الهوية إن كان مطلوباً ومدعوماً في الكروب
+                                mainH.postDelayed({
+                                    val anonJs = if (useAnonymous) {
                                         """
                                         (function() {
-                                            var textToPost = $escapedText;
-                                            var boxes = Array.from(document.querySelectorAll('[role="dialog"] [role="textbox"][contenteditable="true"], [role="textbox"][contenteditable="true"]'));
-                                            var box = boxes.length > 0 ? boxes[boxes.length - 1] : null;
-                                            if (!box) {
-                                                var ta = document.querySelector('textarea[name="xc_message"], textarea');
-                                                if (!ta) return 'NO_EDITOR';
-                                                ta.focus();
-                                                ta.value = textToPost;
-                                                ta.dispatchEvent(new Event('input', { bubbles: true }));
-                                                return 'TYPED_TEXTAREA';
+                                            var scope = document.querySelector('[role="dialog"]') || document;
+                                            var candidates = Array.from(scope.querySelectorAll('[role="switch"], [role="checkbox"], [role="button"], label, span, div'));
+                                            for (var i = 0; i < candidates.length; i++) {
+                                                var el = candidates[i];
+                                                var txt = (el.innerText || el.getAttribute('aria-label') || '').trim().toLowerCase();
+                                                if (txt.indexOf('مجهول') !== -1 || txt.indexOf('anonymous') !== -1) {
+                                                    var checked = el.getAttribute('aria-checked');
+                                                    if (checked !== 'true') {
+                                                        el.click();
+                                                    }
+                                                    return 'ANON_ENABLED';
+                                                }
                                             }
-                                            box.focus();
-                                            document.execCommand('selectAll', false, null);
-                                            document.execCommand('insertText', false, textToPost);
-                                            box.dispatchEvent(new InputEvent('input', { bubbles: true, data: textToPost, inputType: 'insertText' }));
-                                            return 'TYPED_RICH';
+                                            return 'ANON_NOT_SUPPORTED';
                                         })();
                                         """.trimIndent()
-                                    ) { typeRes ->
-                                        val cleanType = typeRes?.trim('"') ?: ""
-                                        if (cleanType == "NO_EDITOR") {
-                                            if (!deferred.isCompleted) {
-                                                deferred.complete(PostOutcome.GroupMinorError("تعذر فتح محرر الكتابة في الكروب"))
-                                            }
-                                            return@evaluateJavascript
-                                        }
+                                    } else {
+                                        "(function(){ return 'ANON_SKIPPED'; })();"
+                                    }
 
-                                        Handler(Looper.getMainLooper()).postDelayed({
+                                    view?.evaluateJavascript(anonJs) { anonRes ->
+                                        val anonStatus = anonRes?.trim('"') ?: ""
+                                        val wasAnonEnabled = anonStatus == "ANON_ENABLED"
+
+                                        // الخطوة 3: تأكيد نافذة مجهول الهوية إن ظهرت + إدخال النص بمرونة
+                                        mainH.postDelayed({
                                             view.evaluateJavascript(
                                                 """
                                                 (function() {
-                                                    var scope = document.querySelector('[role="dialog"]') || document;
-                                                    var btns = Array.from(scope.querySelectorAll('[role="button"], button, input[type="submit"]'));
-                                                    for (var i = 0; i < btns.length; i++) {
-                                                        var b = btns[i];
-                                                        var label = (b.getAttribute('aria-label') || b.innerText || b.value || '').trim();
-                                                        if (label === 'نشر' || label === 'Post') {
-                                                            if (b.getAttribute('aria-disabled') === 'true' || b.disabled) {
-                                                                return 'BTN_DISABLED';
-                                                            }
-                                                            b.click();
-                                                            return 'CLICKED_POST';
+                                                    // الضغط على زر تأكيد النشر كمجهول (متابعة / Continue) إن ظهر
+                                                    var confirmBtns = Array.from(document.querySelectorAll('[role="dialog"] [role="button"], button'));
+                                                    for (var c = 0; c < confirmBtns.length; c++) {
+                                                        var ct = (confirmBtns[c].innerText || confirmBtns[c].getAttribute('aria-label') || '').trim();
+                                                        if (ct === 'متابعة' || ct === 'موافق' || ct === 'Continue' || ct === 'نشر كمجهول الهوية') {
+                                                            confirmBtns[c].click();
+                                                            break;
                                                         }
                                                     }
-                                                    return 'NO_POST_BTN';
+
+                                                    var textToPost = $escapedText;
+                                                    var boxes = Array.from(document.querySelectorAll('[role="dialog"] [role="textbox"][contenteditable="true"], [role="textbox"][contenteditable="true"]'));
+                                                    var box = boxes.length > 0 ? boxes[boxes.length - 1] : null;
+                                                    if (!box) {
+                                                        var ta = document.querySelector('textarea[name="xc_message"], textarea');
+                                                        if (!ta) return 'NO_EDITOR';
+                                                        ta.focus();
+                                                        ta.value = textToPost;
+                                                        ta.dispatchEvent(new Event('input', { bubbles: true }));
+                                                        ta.dispatchEvent(new Event('change', { bubbles: true }));
+                                                        return 'TYPED_TEXTAREA';
+                                                    }
+                                                    box.focus();
+                                                    document.execCommand('selectAll', false, null);
+                                                    document.execCommand('insertText', false, textToPost);
+                                                    box.dispatchEvent(new InputEvent('input', { bubbles: true, data: textToPost, inputType: 'insertText' }));
+                                                    return 'TYPED_RICH';
                                                 })();
                                                 """.trimIndent()
-                                            ) { clickRes ->
-                                                val cleanClick = clickRes?.trim('"') ?: ""
-                                                if (cleanClick == "CLICKED_POST") {
-                                                    Handler(Looper.getMainLooper()).postDelayed({
-                                                        view.evaluateJavascript(
-                                                            """
-                                                            (function() {
-                                                                var bodyTxt = document.body.innerText || '';
-                                                                var isPending = bodyTxt.indexOf('موافقة المسؤول') !== -1 ||
-                                                                                bodyTxt.indexOf('موافقة المشرف') !== -1 ||
-                                                                                bodyTxt.indexOf('قيد المراجعة') !== -1 ||
-                                                                                bodyTxt.indexOf('pending approval') !== -1 ||
-                                                                                bodyTxt.indexOf('submitted for approval') !== -1;
-                                                                var postUrl = '';
-                                                                if (window.location.href && (window.location.href.indexOf('/posts/') !== -1 || window.location.href.indexOf('/permalink/') !== -1)) {
-                                                                    postUrl = window.location.href;
+                                            ) { typeRes ->
+                                                val cleanType = typeRes?.trim('"') ?: ""
+                                                if (cleanType == "NO_EDITOR") {
+                                                    if (!deferred.isCompleted) {
+                                                        deferred.complete(PostOutcome.GroupMinorError("تعذر فتح محرر الكتابة في الكروب"))
+                                                    }
+                                                    return@evaluateJavascript
+                                                }
+
+                                                // الخطوة 4: الضغط على زر «تم» إن وجد في محرر الموبايل ثم زر «نشر / Post»
+                                                mainH.postDelayed({
+                                                    view.evaluateJavascript(
+                                                        """
+                                                        (function() {
+                                                            var scope = document.querySelector('[role="dialog"]') || document;
+                                                            var btns = Array.from(scope.querySelectorAll('[role="button"], button, input[type="submit"]'));
+                                                            for (var k = 0; k < btns.length; k++) {
+                                                                var l0 = (btns[k].getAttribute('aria-label') || btns[k].innerText || '').trim();
+                                                                if (l0 === 'تم' || l0 === 'Done') {
+                                                                    btns[k].click();
+                                                                    break;
                                                                 }
-                                                                if (!postUrl) {
-                                                                    var links = Array.from(document.querySelectorAll('a[href*="/posts/"], a[href*="/permalink/"], a[href*="story_fbid="]'));
-                                                                    for (var i = 0; i < links.length; i++) {
-                                                                        var h = links[i].href || '';
-                                                                        if (h.indexOf('facebook.com') !== -1) {
-                                                                            postUrl = h.split('?')[0];
-                                                                            break;
-                                                                        }
-                                                                    }
-                                                                }
-                                                                if (!postUrl && isPending) {
-                                                                    var base = window.location.href.split('?')[0].replace(/\/+$/, '');
-                                                                    if (base.indexOf('/groups/') !== -1) {
-                                                                        postUrl = base + '/my_pending_content';
-                                                                    }
-                                                                }
-                                                                return JSON.stringify({ pending: isPending, url: postUrl });
-                                                            })();
-                                                            """.trimIndent()
-                                                        ) { infoRaw ->
-                                                            var extractedUrl = ""
-                                                            var isPending = false
-                                                            runCatching {
-                                                                val unquoted = JSONObject("{\"v\":$infoRaw}").optString("v", "{}")
-                                                                val obj = JSONObject(unquoted)
-                                                                isPending = obj.optBoolean("pending", false)
-                                                                extractedUrl = obj.optString("url", "")
                                                             }
+                                                            var postBtns = Array.from(document.querySelectorAll('[role="button"], button, input[type="submit"]'));
+                                                            for (var i = 0; i < postBtns.length; i++) {
+                                                                var b = postBtns[i];
+                                                                var label = (b.getAttribute('aria-label') || b.innerText || b.value || '').trim();
+                                                                if (label === 'نشر' || label === 'Post') {
+                                                                    if (b.getAttribute('aria-disabled') === 'true' || b.disabled) {
+                                                                        return 'BTN_DISABLED';
+                                                                    }
+                                                                    b.click();
+                                                                    return 'CLICKED_POST';
+                                                                }
+                                                            }
+                                                            return 'NO_POST_BTN';
+                                                        })();
+                                                        """.trimIndent()
+                                                    ) { clickRes ->
+                                                        val cleanClick = clickRes?.trim('"') ?: ""
+                                                        if (cleanClick == "CLICKED_POST") {
+                                                            mainH.postDelayed({
+                                                                view.evaluateJavascript(
+                                                                    """
+                                                                    (function() {
+                                                                        var bodyTxt = document.body.innerText || '';
+                                                                        var isPending = bodyTxt.indexOf('موافقة المسؤول') !== -1 ||
+                                                                                        bodyTxt.indexOf('موافقة المشرف') !== -1 ||
+                                                                                        bodyTxt.indexOf('قيد المراجعة') !== -1 ||
+                                                                                        bodyTxt.indexOf('pending approval') !== -1 ||
+                                                                                        bodyTxt.indexOf('submitted for approval') !== -1;
+                                                                        var postUrl = '';
+                                                                        if (window.location.href && (window.location.href.indexOf('/posts/') !== -1 || window.location.href.indexOf('/permalink/') !== -1)) {
+                                                                            postUrl = window.location.href;
+                                                                        }
+                                                                        if (!postUrl) {
+                                                                            var links = Array.from(document.querySelectorAll('a[href*="/posts/"], a[href*="/permalink/"], a[href*="story_fbid="]'));
+                                                                            for (var i = 0; i < links.length; i++) {
+                                                                                var h = links[i].href || '';
+                                                                                if (h.indexOf('facebook.com') !== -1) {
+                                                                                    postUrl = h.split('?')[0];
+                                                                                    break;
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        if (!postUrl && isPending) {
+                                                                            var base = window.location.href.split('?')[0].replace(/\/+$/, '');
+                                                                            if (base.indexOf('/groups/') !== -1) {
+                                                                                postUrl = base + '/my_pending_content';
+                                                                            }
+                                                                        }
+                                                                        return JSON.stringify({ pending: isPending, url: postUrl });
+                                                                    })();
+                                                                    """.trimIndent()
+                                                                ) { infoRaw ->
+                                                                    var extractedUrl = ""
+                                                                    var isPending = false
+                                                                    runCatching {
+                                                                        val unquoted = JSONObject("{\"v\":$infoRaw}").optString("v", "{}")
+                                                                        val obj = JSONObject(unquoted)
+                                                                        isPending = obj.optBoolean("pending", false)
+                                                                        extractedUrl = obj.optString("url", "")
+                                                                    }
+                                                                    if (!deferred.isCompleted) {
+                                                                        deferred.complete(
+                                                                            PostOutcome.Success(
+                                                                                postUrl = extractedUrl.ifBlank { normalizeBrowserUrl(targetMobileUrl) },
+                                                                                pendingApproval = isPending,
+                                                                                postedAnonymously = wasAnonEnabled
+                                                                            )
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }, 5000L)
+                                                        } else {
                                                             if (!deferred.isCompleted) {
-                                                                deferred.complete(
-                                                                    PostOutcome.Success(
-                                                                        postUrl = extractedUrl.ifBlank { targetUrl },
-                                                                        pendingApproval = isPending
-                                                                    )
-                                                                )
+                                                                deferred.complete(PostOutcome.GroupMinorError("تعذر الضغط على زر النشر ($cleanClick)"))
                                                             }
                                                         }
-                                                    }, 4800L)
-                                                } else {
-                                                    if (!deferred.isCompleted) {
-                                                        deferred.complete(PostOutcome.GroupMinorError("تعذر الضغط على زر النشر ($cleanClick)"))
                                                     }
-                                                }
+                                                }, 2000L)
                                             }
-                                        }, 1800L)
+                                        }, if (wasAnonEnabled) 1400L else 600L)
                                     }
-                                }, 2500L)
+                                }, 1800L)
                             }
-                        }, 3000L)
+                        }, 2500L)
                     }
                 }
             }
-            wv.loadUrl(targetUrl)
+            wv.loadUrl(targetMobileUrl)
             deferred.await()
         }
 
