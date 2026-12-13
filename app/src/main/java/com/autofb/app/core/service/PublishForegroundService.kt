@@ -1,970 +1,683 @@
-package com.autofb.app.core.service
+package com.autofb.app
 
 import android.annotation.SuppressLint
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.Service
+import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.webkit.CookieManager
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.view.Gravity
+import android.view.WindowManager
+import android.webkit.*
 import androidx.core.app.NotificationCompat
-import com.autofb.app.R
-import com.autofb.app.core.api.ApiClient
-import com.autofb.app.core.storage.CampaignItem
-import com.autofb.app.core.storage.FbAccountItem
-import com.autofb.app.core.storage.LocalDbHelper
-import com.autofb.app.core.storage.SessionManager
-import com.autofb.app.features.accounts.FbLoginActivity
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import kotlin.random.Random
 
 class PublishForegroundService : Service() {
 
     companion object {
-        const val ACTION_START = "com.autofb.app.ACTION_START_PUBLISH"
-        const val ACTION_PAUSE = "com.autofb.app.ACTION_PAUSE_PUBLISH"
-        const val ACTION_STOP = "com.autofb.app.ACTION_STOP_PUBLISH"
-        const val ACTION_SHUTDOWN_APP = "com.autofb.app.ACTION_SHUTDOWN_APP"
-        const val EXTRA_CAMPAIGN_ID = "campaign_id"
-        const val EXTRA_POST_TEXT = "post_text"
-        const val EXTRA_MEDIA_URIS = "media_uris"
-        const val EXTRA_INTERVAL_SEC = "interval_sec"
+        const val CHANNEL_ID = "autofb_publish_channel"
+        const val NOTIF_ID = 1001
+        const val ACTION_START_CAMPAIGN = "START_CAMPAIGN"
+        const val ACTION_STOP_CAMPAIGN = "STOP_CAMPAIGN"
+        const val ACTION_EMERGENCY_STOP_ALL = "EMERGENCY_STOP_ALL"
 
-        private const val CHANNEL_ID = "autofb_publish_channel"
-        private const val NOTIF_ID = 4041
+        @Volatile
+        var isRunning = false
     }
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var workerJob: Job? = null
     private lateinit var db: LocalDbHelper
-    private lateinit var session: SessionManager
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var hiddenWebView: WebView? = null
-    private var activeCampaignId: Long = -1L
+    private var windowManager: WindowManager? = null
+    private var currentCampaignId: Int = -1
+    private var shouldAbortCurrent = false
 
-    data class QueueTaskItem(
-        val taskId: String,
-        val accountId: Long,
-        val fbUserId: String,
-        val accountName: String,
-        val identityLabel: String,
-        val pageId: String,
-        val groupId: String,
-        val groupName: String,
-        val groupUrl: String,
-        val variantIndex: Int = -1
-    ) {
-        fun toJson(): JSONObject = JSONObject().apply {
-            put("task_id", taskId)
-            put("account_id", accountId)
-            put("fb_user_id", fbUserId)
-            put("account_name", accountName)
-            put("identity_label", identityLabel)
-            put("page_id", pageId)
-            put("group_id", groupId)
-            put("group_name", groupName)
-            put("group_url", groupUrl)
-            put("variant_index", variantIndex)
+    private var pendingFileCallback: ValueCallback<Array<android.net.Uri>>? = null
+    private var pendingImageFile: File? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        db = LocalDbHelper(this)
+        createNotificationChannel()
+        setupHiddenWebView()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val action = intent?.action ?: ""
+        when (action) {
+            ACTION_EMERGENCY_STOP_ALL -> {
+                shouldAbortCurrent = true
+                mainHandler.removeCallbacksAndMessages(null)
+                db.getAllCampaigns().forEach {
+                    if (it.status == "running") {
+                        clearCountdownFields(it)
+                        db.updateCampaignStatus(it.id, "paused")
+                    }
+                }
+                isRunning = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_STOP_CAMPAIGN -> {
+                val cid = intent?.getIntExtra("campaign_id", -1) ?: -1
+                if (cid == currentCampaignId) {
+                    shouldAbortCurrent = true
+                    mainHandler.removeCallbacksAndMessages(null)
+                }
+                if (cid != -1) {
+                    db.getAllCampaigns().find { it.id == cid }?.let { clearCountdownFields(it) }
+                    db.updateCampaignStatus(cid, "paused")
+                }
+                isRunning = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_START_CAMPAIGN -> {
+                val cid = intent?.getIntExtra("campaign_id", -1) ?: -1
+                if (cid != -1) {
+                    currentCampaignId = cid
+                    shouldAbortCurrent = false
+                    isRunning = true
+                    startForeground(NOTIF_ID, buildNotification("بدء تشغيل حملة النشر..."))
+                    processNextInCampaign(cid)
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun clearCountdownFields(campaign: CampaignEntity) {
+        try {
+            val extra = JSONObject(campaign.extraJson)
+            extra.put("next_post_at_ms", 0L)
+            extra.put("chosen_wait_sec", 0)
+            extra.put("current_action_label", "")
+            db.updateCampaignProgress(
+                id = campaign.id,
+                status = campaign.status,
+                sentCount = campaign.sentCount,
+                failedCount = campaign.failedCount,
+                extraJson = extra.toString()
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun setupHiddenWebView() {
+        try {
+            windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val wv = WebView(applicationContext)
+            wv.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                allowFileAccess = true
+                allowContentAccess = true
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                userAgentString = FbLoginActivity.MOBILE_UA
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            }
+
+            wv.webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<android.net.Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    pendingFileCallback?.onReceiveValue(null)
+                    pendingFileCallback = filePathCallback
+                    val f = pendingImageFile
+                    if (f != null && f.exists()) {
+                        val uri = android.net.Uri.fromFile(f)
+                        pendingFileCallback?.onReceiveValue(arrayOf(uri))
+                        pendingFileCallback = null
+                        return true
+                    }
+                    pendingFileCallback?.onReceiveValue(null)
+                    pendingFileCallback = null
+                    return true
+                }
+            }
+
+            val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else
+                @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+
+            val params = WindowManager.LayoutParams(
+                420, 820, layoutType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = -2000
+                y = -2000
+            }
+
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || android.provider.Settings.canDrawOverlays(this)) {
+                windowManager?.addView(wv, params)
+            }
+            hiddenWebView = wv
+        } catch (_: Exception) {
+            hiddenWebView = WebView(applicationContext).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.userAgentString = FbLoginActivity.MOBILE_UA
+            }
+        }
+    }
+
+    private fun processNextInCampaign(campaignId: Int) {
+        if (shouldAbortCurrent) return
+        val campaign = db.getAllCampaigns().find { it.id == campaignId }
+        if (campaign == null || campaign.status != "running") {
+            isRunning = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
         }
 
-        companion object {
-            fun fromJson(obj: JSONObject): QueueTaskItem = QueueTaskItem(
-                taskId = obj.optString("task_id", ""),
-                accountId = obj.optLong("account_id", 0L),
-                fbUserId = obj.optString("fb_user_id", ""),
-                accountName = obj.optString("account_name", ""),
-                identityLabel = obj.optString("identity_label", ""),
-                pageId = obj.optString("page_id", ""),
-                groupId = obj.optString("group_id", ""),
-                groupName = obj.optString("group_name", ""),
-                groupUrl = obj.optString("group_url", ""),
-                variantIndex = obj.optInt("variant_index", -1)
+        val extra = JSONObject(campaign.extraJson)
+        val queue = extra.optJSONArray("queue") ?: JSONArray()
+        val history = extra.optJSONArray("history") ?: JSONArray()
+
+        if (queue.length() == 0) {
+            extra.put("next_post_at_ms", 0L)
+            extra.put("chosen_wait_sec", 0)
+            extra.put("current_action_label", "اكتملت الحملة بالكامل ✅")
+            db.updateCampaignProgress(
+                id = campaignId,
+                status = "completed",
+                sentCount = campaign.sentCount,
+                failedCount = campaign.failedCount,
+                extraJson = extra.toString()
+            )
+            updateNotification("✅ اكتملت الحملة: نجح ${campaign.sentCount} | فشل ${campaign.failedCount}")
+            isRunning = false
+            stopForeground(STOP_FOREGROUND_DETACH)
+            stopSelf()
+            return
+        }
+
+        val item = queue.getJSONObject(0)
+        val targetType = item.optString("target_type", "group")
+        val targetUrl = item.optString("target_url", "")
+        val targetName = item.optString("target_name", "")
+        val accountUid = item.optString("account_uid", "")
+        val accountName = item.optString("account_name", "")
+        val isPage = item.optBoolean("is_page", false)
+        val pageId = item.optString("page_id", "")
+        val pageName = item.optString("page_name", "")
+        val identityLabel = item.optString("identity_label", accountName)
+        val postText = item.optString("post_text", "")
+        val imagePath = item.optString("image_path", "")
+
+        extra.put("next_post_at_ms", 0L)
+        extra.put("chosen_wait_sec", 0)
+        extra.put("current_action_label", "🚀 جاري النشر الآن في: $targetName")
+        db.updateCampaignProgress(
+            id = campaignId,
+            status = "running",
+            sentCount = campaign.sentCount,
+            failedCount = campaign.failedCount,
+            extraJson = extra.toString()
+        )
+
+        updateNotification("🚀 جاري النشر في: $targetName ($identityLabel)")
+
+        val account = db.getAllAccounts().find { it.uid == accountUid }
+        if (account == null) {
+            recordResultAndScheduleNext(
+                campaignId, item, false,
+                "الحساب غير موجود بقاعدة البيانات",
+                campaign.delayMinSec, campaign.delayMaxSec
+            )
+            return
+        }
+
+        executeWebViewPost(
+            account = account,
+            targetType = targetType,
+            targetUrl = targetUrl,
+            isPage = isPage,
+            pageId = pageId,
+            pageName = pageName,
+            postText = postText,
+            imagePath = imagePath
+        ) { success, detail ->
+            if (shouldAbortCurrent) return@executeWebViewPost
+            recordResultAndScheduleNext(
+                campaignId, item, success, detail,
+                campaign.delayMinSec, campaign.delayMaxSec
             )
         }
     }
 
-    private sealed class PostOutcome {
-        data class Success(val postUrl: String, val pendingApproval: Boolean, val postedAnonymously: Boolean) : PostOutcome()
-        data class AccountFatalError(val reason: String) : PostOutcome()
-        data class GroupMinorError(val reason: String) : PostOutcome()
-    }
-
-    override fun onCreate() {
-        super.onCreate()
-        db = LocalDbHelper.getInstance(this)
-        session = SessionManager(this)
-        createNotificationChannel()
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: ACTION_START
-        val incomingCampId = intent?.getLongExtra(EXTRA_CAMPAIGN_ID, -1L) ?: -1L
-
-        if (action == ACTION_SHUTDOWN_APP) {
-            session.clearInMemoryVerification()
-            workerJob?.cancel()
-            updateNotification("تم إيقاف المحرك وإغلاق البرنامج")
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        if (action == ACTION_PAUSE) {
-            if (incomingCampId > 0L) {
-                val camp = db.getAllCampaigns().find { it.id == incomingCampId }
-                if (camp != null) {
-                    db.updateCampaignProgress(camp.id, "paused", camp.successCount, camp.failCount)
-                }
-            }
-            if (incomingCampId <= 0L || incomingCampId == activeCampaignId) {
-                workerJob?.cancel()
-                updateNotification("⏸️ تم إيقاف الحملة مؤقتاً")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            }
-            return START_NOT_STICKY
-        }
-
-        if (action == ACTION_STOP) {
-            if (incomingCampId > 0L) {
-                val camp = db.getAllCampaigns().find { it.id == incomingCampId }
-                if (camp != null) {
-                    db.updateCampaignProgress(camp.id, "stopped", camp.successCount, camp.failCount)
-                    db.setRowExtraField("campaigns", camp.id, "remaining_tasks", JSONArray())
-                }
-                if (incomingCampId == activeCampaignId) {
-                    workerJob?.cancel()
-                    updateNotification("🛑 تم إيقاف الحملة نهائياً")
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
-            } else {
-                db.getAllCampaigns().filter { it.status == "running" || it.status == "paused" }.forEach {
-                    db.updateCampaignProgress(it.id, "stopped", it.successCount, it.failCount)
-                }
-                workerJob?.cancel()
-                updateNotification("🛑 تم إيقاف جميع الحملات")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            }
-            return START_NOT_STICKY
-        }
-
-        val campaignId = incomingCampId
-        activeCampaignId = campaignId
-        val fallbackPostText = intent?.getStringExtra(EXTRA_POST_TEXT) ?: ""
-        val fallbackIntervalSec = intent?.getIntExtra(EXTRA_INTERVAL_SEC, 30) ?: 30
-
-        startForeground(NOTIF_ID, buildNotification("جاري التحقق من الترخيص وتجهيز طابور النشر..."))
-
-        workerJob?.cancel()
-        workerJob = serviceScope.launch {
-            runSequentialQueue(campaignId, fallbackPostText, fallbackIntervalSec)
-        }
-
-        return START_NOT_STICKY
-    }
-
-    private fun resolvePostTextForTask(campaignId: Long, fallbackPostText: String, task: QueueTaskItem, stepCounter: Int): String {
-        val extra = db.getRowExtraObject("campaigns", campaignId)
-        val variantsArr = extra.optJSONArray("variants")
-        var chosen = fallbackPostText
-        if (variantsArr != null && variantsArr.length() > 0) {
-            val validList = mutableListOf<String>()
-            for (i in 0 until variantsArr.length()) {
-                val t = variantsArr.optString(i, "").trim()
-                if (t.isNotEmpty()) validList.add(t)
-            }
-            if (validList.isNotEmpty()) {
-                chosen = if (task.variantIndex in validList.indices) {
-                    validList[task.variantIndex]
-                } else {
-                    validList[stepCounter % validList.size]
-                }
-            }
-        }
-        val addGroupName = extra.optBoolean("add_group_name", false)
-        val antiSpam = extra.optBoolean("anti_spam", false)
-        return buildString {
-            if (addGroupName && task.groupName.isNotBlank()) {
-                append(task.groupName.trim()).append("\n\n")
-            }
-            append(chosen.trim())
-            if (antiSpam) {
-                val codeTag = (1000..9999).random()
-                append("\n\n#$codeTag")
-            }
-        }
-    }
-
-    private fun computeNextRandomDelaySec(campaignId: Long, baseIntervalSec: Int): Int {
-        val extra = db.getRowExtraObject("campaigns", campaignId)
-        val minSec = extra.optInt("interval_min_sec", baseIntervalSec).coerceAtLeast(10)
-        val maxSec = extra.optInt("interval_max_sec", minSec).coerceAtLeast(minSec)
-        return if (maxSec > minSec) {
-            (minSec..maxSec).random()
-        } else {
-            minSec
-        }
-    }
-
-    private suspend fun runSequentialQueue(
-        campaignId: Long,
-        fallbackPostText: String,
-        fallbackIntervalSec: Int
+    private fun executeWebViewPost(
+        account: AccountEntity,
+        targetType: String,
+        targetUrl: String,
+        isPage: Boolean,
+        pageId: String,
+        pageName: String,
+        postText: String,
+        imagePath: String,
+        onDone: (Boolean, String) -> Unit
     ) {
-        val code = session.getCode()
-        val deviceId = session.getDeviceId()
-        if (code.isEmpty()) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+        val wv = hiddenWebView
+        if (wv == null) {
+            onDone(false, "تعذر تهيئة المتصفح الداخلي")
             return
         }
 
-        val initialCamp = withContext(Dispatchers.IO) {
-            db.getAllCampaigns().find { it.id == campaignId }
-        }
-        val activePostText = initialCamp?.postText?.ifBlank { fallbackPostText } ?: fallbackPostText
-        val activeIntervalSec = (initialCamp?.intervalSeconds ?: fallbackIntervalSec).coerceAtLeast(10)
-
-        var successTotal = initialCamp?.successCount ?: 0
-        var failTotal = initialCamp?.failCount ?: 0
-
-        var remainingTasks = withContext(Dispatchers.IO) {
-            loadOrBuildRemainingTasks(campaignId)
-        }
-
-        if (remainingTasks.isEmpty()) {
-            withContext(Dispatchers.IO) {
-                db.updateCampaignProgress(campaignId, "completed", successTotal, failTotal)
-            }
-            updateNotification("✅ لا توجد مهام متبقية في طابور الحملة")
-            delay(2000L)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return
-        }
-
-        val activeIds = remainingTasks.map { it.fbUserId }.distinct()
-        val includesPages = remainingTasks.any { it.pageId.isNotEmpty() }
-
-        val startAuth = ApiClient.authorizeCampaign(code, deviceId, activeIds, includesPages)
-        if (!startAuth.optBoolean("ok", false)) {
-            withContext(Dispatchers.IO) {
-                db.updateCampaignProgress(campaignId, "stopped", successTotal, failTotal)
-            }
-            updateNotification("⛔ تم إيقاف الحملة: ${startAuth.optString("error", "رفض الترخيص")}")
-            delay(3000L)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return
-        }
-        session.applyServerPayload(code, startAuth)
-
-        withContext(Dispatchers.IO) {
-            db.updateCampaignProgress(campaignId, "running", successTotal, failTotal)
-        }
-
-        var currentOpenedAccountId = -1L
-        var lastServerCheckAtMs = System.currentTimeMillis()
-        var stopStatusToPersist = "completed"
-        var stepIndex = 0
-
-        try {
-            while (true) {
-                val liveCamp: CampaignItem? = withContext(Dispatchers.IO) {
-                    db.getAllCampaigns().find { it.id == campaignId }
-                }
-                if (liveCamp == null || liveCamp.status == "stopped") {
-                    stopStatusToPersist = "stopped"
-                    break
-                }
-                if (liveCamp.status == "paused") {
-                    stopStatusToPersist = "paused"
-                    break
-                }
-
-                val basePostText = liveCamp.postText.ifBlank { activePostText }
-                val baseIntervalSec = liveCamp.intervalSeconds.coerceAtLeast(10)
-
-                remainingTasks = withContext(Dispatchers.IO) {
-                    readRemainingTasksFromDb(campaignId)
-                }
-                if (remainingTasks.isEmpty()) {
-                    stopStatusToPersist = "completed"
-                    break
-                }
-
-                val task = remainingTasks.first()
-                val (currentPostText, useAnonymous) = withContext(Dispatchers.IO) {
-                    val txt = resolvePostTextForTask(campaignId, basePostText, task, stepIndex++)
-                    val anon = db.getRowExtraObject("campaigns", campaignId).optBoolean("anonymous_post", false)
-                    txt to anon
-                }
-
-                if (System.currentTimeMillis() - lastServerCheckAtMs > 180_000L) {
-                    val midAuth = ApiClient.verifyDuringCampaign(
-                        code = code,
-                        deviceId = deviceId,
-                        activeFbIds = remainingTasks.map { it.fbUserId }.distinct(),
-                        includesPages = remainingTasks.any { it.pageId.isNotEmpty() },
-                        maxRetries = 5
-                    )
-                    if (!midAuth.optBoolean("ok", false)) {
-                        val stopReason = midAuth.optString("error", "تم إيقاف الاشتراك من السيرفر")
-                        withContext(Dispatchers.IO) {
-                            db.addPublishLog(
-                                campaignId,
-                                task.accountName,
-                                "نظام الحماية",
-                                "-",
-                                "stopped",
-                                "⛔ $stopReason"
-                            )
-                        }
-                        stopStatusToPersist = "stopped"
-                        updateNotification("⛔ $stopReason")
-                        delay(3000L)
-                        break
-                    }
-                    session.applyServerPayload(code, midAuth)
-                    lastServerCheckAtMs = System.currentTimeMillis()
-                }
-
-                val account = withContext(Dispatchers.IO) {
-                    db.getAccountById(task.accountId) ?: db.getAccountByFbId(task.fbUserId)
-                }
-
-                if (account == null || account.status == "needs_update") {
-                    withContext(Dispatchers.IO) {
-                        removeAccountTasksFromQueue(campaignId, task.accountId)
-                    }
-                    continue
-                }
-
-                val cleanAccName = if (FbLoginActivity.isInvalidAccountTitle(account.name)) {
-                    "حساب فيسبوك (${account.fbUserId})"
-                } else {
-                    account.name
-                }
-
-                if (currentOpenedAccountId != account.id) {
-                    if (currentOpenedAccountId != -1L) {
-                        closeAndWipeSession()
-                        updateNotification("تبريد 8 ثوانٍ قبل فتح الحساب التالي ($cleanAccName)...")
-                        delay(8_000L)
-                    }
-                    updateNotification("فتح جلسة الحساب: $cleanAccName (متبقي ${remainingTasks.size} مهام)")
-                    openIsolatedSession(account)
-                    currentOpenedAccountId = account.id
-                }
-
-                updateNotification("$cleanAccName ➔ ${task.groupName} (متبقي ${remainingTasks.size})")
-                val outcome = publishSinglePost(account, task, currentPostText, useAnonymous)
-
-                withContext(Dispatchers.IO) {
-                    removeTaskFromQueue(campaignId, task.taskId)
-                }
-
-                val normalizedGroupUrl = normalizeBrowserUrl(
-                    if (task.groupUrl.startsWith("http")) task.groupUrl else "https://www.facebook.com/groups/${task.groupId}/"
-                )
-
-                when (outcome) {
-                    is PostOutcome.Success -> {
-                        successTotal++
-                        val finalPostUrl = normalizeBrowserUrl(outcome.postUrl.ifBlank { normalizedGroupUrl })
-                        val anonNote = if (outcome.postedAnonymously) " (كمجهول الهوية 🕵️)" else ""
-                        val statusMsg = if (outcome.pendingApproval) {
-                            "تم إرسال المنشور$anonNote وبانتظار موافقة الأدمن\nالرابط: $finalPostUrl"
-                        } else {
-                            "تم النشر بنجاح$anonNote\nالرابط: $finalPostUrl"
-                        }
-                        withContext(Dispatchers.IO) {
-                            db.addPublishLog(
-                                campaignId,
-                                cleanAccName,
-                                task.identityLabel,
-                                task.groupName,
-                                "success",
-                                statusMsg
-                            )
-                            saveSuccessLinkEntry(
-                                campaignId = campaignId,
-                                groupName = task.groupName,
-                                groupUrl = normalizedGroupUrl,
-                                postUrl = finalPostUrl,
-                                pendingApproval = outcome.pendingApproval,
-                                accountName = cleanAccName,
-                                identityName = task.identityLabel
-                            )
-                            db.updateCampaignProgress(campaignId, "running", successTotal, failTotal)
-                        }
-                        val hasMore = withContext(Dispatchers.IO) {
-                            readRemainingTasksFromDb(campaignId).isNotEmpty()
-                        }
-                        if (hasMore) {
-                            val waitSec = withContext(Dispatchers.IO) {
-                                computeNextRandomDelaySec(campaignId, baseIntervalSec)
-                            }
-                            updateNotification("✅ نجح في (${task.groupName}) — انتظار عشوائي ${waitSec} ثانية...")
-                            delay(waitSec * 1000L)
-                        }
-                    }
-
-                    is PostOutcome.GroupMinorError -> {
-                        failTotal++
-                        withContext(Dispatchers.IO) {
-                            db.addPublishLog(
-                                campaignId,
-                                cleanAccName,
-                                task.identityLabel,
-                                task.groupName,
-                                "failed",
-                                outcome.reason
-                            )
-                            db.updateCampaignProgress(campaignId, "running", successTotal, failTotal)
-                        }
-                        delay(4000L)
-                    }
-
-                    is PostOutcome.AccountFatalError -> {
-                        failTotal++
-                        withContext(Dispatchers.IO) {
-                            db.markAccountNeedsUpdate(account.id, outcome.reason)
-                            removeAccountTasksFromQueue(campaignId, account.id)
-                            db.addPublishLog(
-                                campaignId,
-                                cleanAccName,
-                                task.identityLabel,
-                                task.groupName,
-                                "account_stopped",
-                                "⚠️ توقف الحساب ويحتاج تحديث: ${outcome.reason}"
-                            )
-                            db.updateCampaignProgress(campaignId, "running", successTotal, failTotal)
-                        }
-                        closeAndWipeSession()
-                        currentOpenedAccountId = -1L
-                        updateNotification("⚠️ توقف ($cleanAccName) — جاري الانتقال للحساب التالي")
-                        delay(3000L)
-                    }
-                }
-            }
-
-            withContext(Dispatchers.IO) {
-                val latest = db.getAllCampaigns().find { it.id == campaignId }
-                val finalState = if (latest?.status == "paused") "paused" else stopStatusToPersist
-                db.updateCampaignProgress(campaignId, finalState, successTotal, failTotal)
-            }
-
-            if (stopStatusToPersist == "completed") {
-                updateNotification("✅ اكتملت الحملة: نجح $successTotal | فشل $failTotal")
-                delay(3000L)
-            }
-        } catch (_: CancellationException) {
-            withContext(Dispatchers.IO) {
-                val latest = db.getAllCampaigns().find { it.id == campaignId }
-                val preserveStatus = if (latest?.status == "paused") "paused" else "stopped"
-                db.updateCampaignProgress(campaignId, preserveStatus, successTotal, failTotal)
-            }
-        } finally {
-            closeAndWipeSession()
-            activeCampaignId = -1L
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }
-    }
-
-    private fun normalizeBrowserUrl(raw: String): String {
-        return raw
-            .replace("mbasic.facebook.com", "www.facebook.com")
-            .replace("m.facebook.com", "www.facebook.com")
-            .trim()
-    }
-
-    private fun toMobileGroupUrl(raw: String, groupId: String): String {
-        if (raw.startsWith("http")) {
-            return raw
-                .replace("www.facebook.com", "m.facebook.com")
-                .replace("mbasic.facebook.com", "m.facebook.com")
-        }
-        return "https://m.facebook.com/groups/$groupId/"
-    }
-
-    private fun saveSuccessLinkEntry(
-        campaignId: Long,
-        groupName: String,
-        groupUrl: String,
-        postUrl: String,
-        pendingApproval: Boolean,
-        accountName: String,
-        identityName: String
-    ) {
-        val extra = db.getRowExtraObject("campaigns", campaignId)
-        val arr = extra.optJSONArray("success_posts") ?: JSONArray()
-        val entry = JSONObject().apply {
-            put("group_name", groupName)
-            put("group_url", groupUrl)
-            put("post_url", postUrl)
-            put("pending_approval", pendingApproval)
-            put("account_name", accountName)
-            put("identity_name", identityName)
-            put("timestamp", System.currentTimeMillis())
-        }
-        arr.put(entry)
-        db.setRowExtraField("campaigns", campaignId, "success_posts", arr)
-    }
-
-    private fun loadOrBuildRemainingTasks(campaignId: Long): List<QueueTaskItem> {
-        val existing = readRemainingTasksFromDb(campaignId)
-        if (existing.isNotEmpty()) return existing
-
-        val groups = db.getSelectedGroups()
-        val maxAcc = session.getMaxAccounts()
-        val allowPages = session.isPagePostingEnabled()
-        val accountsQueue = db.getAllAccounts()
-            .take(maxAcc)
-            .filter { acc ->
-                acc.status != "needs_update" &&
-                    (acc.publishPersonal || (allowPages && acc.pages.any { it.isEnabled }))
-            }
-
-        val built = mutableListOf<QueueTaskItem>()
-        var seq = 1
-        for (account in accountsQueue) {
-            val cleanAccName = if (FbLoginActivity.isInvalidAccountTitle(account.name)) {
-                "حساب فيسبوك (${account.fbUserId})"
-            } else {
-                account.name
-            }
-            val identities = mutableListOf<Pair<String, String>>()
-            if (account.publishPersonal) {
-                identities.add("الحساب الشخصي ($cleanAccName)" to "")
-            }
-            if (allowPages) {
-                for (page in account.pages.filter { it.isEnabled }) {
-                    identities.add("صفحة: ${page.pageName}" to page.pageId)
-                }
-            }
-            for ((label, pid) in identities) {
-                for (grp in groups) {
-                    built.add(
-                        QueueTaskItem(
-                            taskId = "t_${campaignId}_${seq++}_${grp.groupId}",
-                            accountId = account.id,
-                            fbUserId = account.fbUserId,
-                            accountName = cleanAccName,
-                            identityLabel = label,
-                            pageId = pid,
-                            groupId = grp.groupId,
-                            groupName = grp.name,
-                            groupUrl = grp.url
-                        )
-                    )
-                }
-            }
-        }
-
-        saveRemainingTasksToDb(campaignId, built)
-        return built
-    }
-
-    private fun readRemainingTasksFromDb(campaignId: Long): List<QueueTaskItem> {
-        val extra = db.getRowExtraObject("campaigns", campaignId)
-        val arr = extra.optJSONArray("remaining_tasks") ?: return emptyList()
-        val list = mutableListOf<QueueTaskItem>()
-        for (i in 0 until arr.length()) {
-            arr.optJSONObject(i)?.let { list.add(QueueTaskItem.fromJson(it)) }
-        }
-        return list
-    }
-
-    private fun saveRemainingTasksToDb(campaignId: Long, tasks: List<QueueTaskItem>) {
-        val arr = JSONArray()
-        tasks.forEach { arr.put(it.toJson()) }
-        db.setRowExtraField("campaigns", campaignId, "remaining_tasks", arr)
-    }
-
-    private fun removeTaskFromQueue(campaignId: Long, taskId: String) {
-        val updated = readRemainingTasksFromDb(campaignId).filterNot { it.taskId == taskId }
-        saveRemainingTasksToDb(campaignId, updated)
-    }
-
-    private fun removeAccountTasksFromQueue(campaignId: Long, accountId: Long) {
-        val updated = readRemainingTasksFromDb(campaignId).filterNot { it.accountId == accountId }
-        saveRemainingTasksToDb(campaignId, updated)
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun openIsolatedSession(account: FbAccountItem) {
-        closeAndWipeSession()
+        pendingImageFile = if (imagePath.isNotBlank()) File(imagePath) else null
 
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
-        for (part in account.cookies.split(";")) {
-            val trimmed = part.trim()
-            if (trimmed.contains("=")) {
-                cm.setCookie("https://.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
-                cm.setCookie("https://www.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
-                cm.setCookie("https://m.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
-            }
-        }
-        cm.flush()
-
-        hiddenWebView = WebView(applicationContext).apply {
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
-                useWideViewPort = true
-                loadWithOverviewMode = true
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            }
-        }
-        hiddenWebView?.let { cm.setAcceptThirdPartyCookies(it, true) }
-        delay(1200L)
-    }
-
-    private suspend fun closeAndWipeSession() {
-        try {
-            hiddenWebView?.stopLoading()
-            hiddenWebView?.loadUrl("about:blank")
-            hiddenWebView?.clearHistory()
-            hiddenWebView?.clearCache(true)
-            hiddenWebView?.destroy()
-        } catch (_: Exception) { }
-        hiddenWebView = null
-
-        val done = CompletableDeferred<Unit>()
-        val cm = CookieManager.getInstance()
+        cm.setAcceptThirdPartyCookies(wv, true)
         cm.removeAllCookies {
-            cm.flush()
-            done.complete(Unit)
-        }
-        withTimeoutOrNull(3000L) { done.await() }
-    }
-
-    private suspend fun publishSinglePost(
-        account: FbAccountItem,
-        task: QueueTaskItem,
-        postText: String,
-        useAnonymous: Boolean
-    ): PostOutcome {
-        val wv = hiddenWebView ?: return PostOutcome.AccountFatalError("تعذر تهيئة متصفح الجلسة")
-        val targetMobileUrl = toMobileGroupUrl(task.groupUrl, task.groupId)
-
-        val pageResult = withTimeoutOrNull(50_000L) {
-            val deferred = CompletableDeferred<PostOutcome>()
-            var startedPosting = false
-            val mainH = Handler(Looper.getMainLooper())
-
-            fun tryOpenComposerWithRetry(view: WebView?, attempt: Int, onOpened: () -> Unit) {
-                if (deferred.isCompleted || view == null) return
-                view.evaluateJavascript(
-                    """
-                    (function() {
-                        window.scrollTo(0, 0);
-                        var bodyTxt = (document.body.innerText || '').toLowerCase();
-                        if (bodyTxt.indexOf('تم حظرك') !== -1 || bodyTxt.indexOf('you\'re temporarily blocked') !== -1 ||
-                            bodyTxt.indexOf('account has been locked') !== -1 || bodyTxt.indexOf('تم قفل حسابك') !== -1) {
-                            return 'FATAL_BAN';
-                        }
-
-                        var existingBox = document.querySelector('[role="textbox"][contenteditable="true"], textarea[name="xc_message"], textarea');
-                        if (existingBox && existingBox.offsetParent !== null) return 'ALREADY_OPEN';
-
-                        var phrases = [
-                            'اكتب شيئاً', 'اكتب شيئا', 'اكتب شيء',
-                            'مشاركة فكرة', 'بم تفكر', 'إنشاء منشور', 'انشاء منشور',
-                            'بدء مناقشة', 'انشر شيئاً', 'اكتب منشوراً',
-                            'write something', 'share a thought', 'create a public post',
-                            'start discussion', 'post something', 'what\'s on your mind'
-                        ];
-
-                        var nodes = Array.from(document.querySelectorAll('[role="button"], button, a, div[tabindex="0"], span, div'));
-                        for (var i = 0; i < nodes.length; i++) {
-                            var el = nodes[i];
-                            var txt = (el.innerText || '').trim().toLowerCase();
-                            var aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
-                            if (txt.length > 90 && aria.length > 90) continue;
-                            for (var p = 0; p < phrases.length; p++) {
-                                if ((txt && txt.indexOf(phrases[p]) !== -1) || (aria && aria.indexOf(phrases[p]) !== -1)) {
-                                    el.click();
-                                    return 'OPENED_COMPOSER';
-                                }
-                            }
-                        }
-                        return 'NOT_YET';
-                    })();
-                    """.trimIndent()
-                ) { raw ->
-                    val res = raw?.trim('"') ?: ""
-                    when (res) {
-                        "FATAL_BAN" -> {
-                            if (!deferred.isCompleted) {
-                                deferred.complete(PostOutcome.AccountFatalError("تم رصد حظر أو تقييد نشر على الحساب"))
-                            }
-                        }
-                        "OPENED_COMPOSER", "ALREADY_OPEN" -> {
-                            onOpened()
-                        }
-                        else -> {
-                            if (attempt < 6) {
-                                mainH.postDelayed({
-                                    tryOpenComposerWithRetry(view, attempt + 1, onOpened)
-                                }, 1500L)
-                            } else if (!deferred.isCompleted) {
-                                deferred.complete(
-                                    PostOutcome.GroupMinorError("صندوق النشر غير متاح في هذا الكروب (قد يتطلب انضماماً أو موافقة)")
-                                )
-                            }
+            val hosts = listOf(
+                "https://m.facebook.com",
+                "https://www.facebook.com",
+                "https://facebook.com"
+            )
+            account.cookies.split(";").forEach { part ->
+                val p = part.trim()
+                val eq = p.indexOf('=')
+                if (eq > 0) {
+                    val k = p.substring(0, eq).trim()
+                    val v = p.substring(eq + 1).trim()
+                    if (k.isNotBlank() && v.isNotBlank()) {
+                        hosts.forEach { host ->
+                            cm.setCookie(host, "$k=$v; Path=/; Secure")
                         }
                     }
                 }
             }
+            cm.flush()
+
+            val check = cm.getCookie("https://m.facebook.com") ?: ""
+            if (!check.contains("c_user=") || !check.contains("xs=")) {
+                onDone(false, "انتهت جلسة الحساب (يرجى إعادة تسجيل دخول الحساب)")
+                return@removeAllCookies
+            }
+
+            wv.settings.userAgentString = FbLoginActivity.MOBILE_UA
+
+            val mobileTargetUrl = when {
+                targetType == "timeline" -> "https://m.facebook.com/me"
+                targetUrl.contains("facebook.com") ->
+                    targetUrl.replace("https://www.facebook.com", "https://m.facebook.com")
+                        .replace("http://www.facebook.com", "https://m.facebook.com")
+                        .replace("https://web.facebook.com", "https://m.facebook.com")
+                else -> "https://m.facebook.com/groups/$targetUrl"
+            }
+
+            var stepHandled = false
+            var timeoutRunnable: Runnable? = null
+
+            fun finishOnce(ok: Boolean, msg: String) {
+                if (stepHandled) return
+                stepHandled = true
+                timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                onDone(ok, msg)
+            }
+
+            timeoutRunnable = Runnable {
+                finishOnce(false, "انتهت مهلة التحميل (بطء الإنترنت أو قيود من فيسبوك)")
+            }
+            mainHandler.postDelayed(timeoutRunnable, 45000)
 
             wv.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
-                    val u = url ?: ""
-                    if (u.contains("login.php") || u.contains("/login") || u.contains("checkpoint") || u.contains("recover")) {
-                        if (!deferred.isCompleted) {
-                            deferred.complete(
-                                PostOutcome.AccountFatalError("انتهت صلاحية الجلسة أو الحساب مقيد (Checkpoint)")
-                            )
-                        }
+                    super.onPageFinished(view, url)
+                    if (stepHandled) return
+                    val cur = url ?: ""
+                    if (cur.contains("login.php") || cur.contains("/login/") || cur.contains("checkpoint")) {
+                        finishOnce(false, "الجلسة منتهية أو الحساب يطلب تحقق أمني (Checkpoint)")
                         return
                     }
 
-                    if (!startedPosting) {
-                        startedPosting = true
-                        val escapedText = JSONObject.quote(postText)
-
-                        mainH.postDelayed({
-                            tryOpenComposerWithRetry(view, 0) {
-                                mainH.postDelayed({
-                                    val anonJs = if (useAnonymous) {
-                                        """
-                                        (function() {
-                                            var scope = document.querySelector('[role="dialog"]') || document;
-                                            var candidates = Array.from(scope.querySelectorAll('[role="switch"], [role="checkbox"], [role="button"], label, span, div'));
-                                            for (var i = 0; i < candidates.length; i++) {
-                                                var el = candidates[i];
-                                                var txt = (el.innerText || el.getAttribute('aria-label') || '').trim().toLowerCase();
-                                                if (txt.indexOf('مجهول') !== -1 || txt.indexOf('anonymous') !== -1) {
-                                                    var checked = el.getAttribute('aria-checked');
-                                                    if (checked !== 'true') {
-                                                        el.click();
-                                                    }
-                                                    return 'ANON_ENABLED';
-                                                }
-                                            }
-                                            return 'ANON_NOT_SUPPORTED';
-                                        })();
-                                        """.trimIndent()
-                                    } else {
-                                        "(function(){ return 'ANON_SKIPPED'; })();"
-                                    }
-
-                                    view?.evaluateJavascript(anonJs) { anonRes ->
-                                        val anonStatus = anonRes?.trim('"') ?: ""
-                                        val wasAnonEnabled = anonStatus == "ANON_ENABLED"
-
-                                        mainH.postDelayed({
-                                            view.evaluateJavascript(
-                                                """
-                                                (function() {
-                                                    var confirmBtns = Array.from(document.querySelectorAll('[role="dialog"] [role="button"], button'));
-                                                    for (var c = 0; c < confirmBtns.length; c++) {
-                                                        var ct = (confirmBtns[c].innerText || confirmBtns[c].getAttribute('aria-label') || '').trim();
-                                                        if (ct === 'متابعة' || ct === 'موافق' || ct === 'Continue' || ct === 'نشر كمجهول الهوية') {
-                                                            confirmBtns[c].click();
-                                                            break;
-                                                        }
-                                                    }
-
-                                                    var textToPost = $escapedText;
-                                                    var boxes = Array.from(document.querySelectorAll('[role="dialog"] [role="textbox"][contenteditable="true"], [role="textbox"][contenteditable="true"]'));
-                                                    var box = boxes.length > 0 ? boxes[boxes.length - 1] : null;
-                                                    if (!box) {
-                                                        var ta = document.querySelector('textarea[name="xc_message"], textarea');
-                                                        if (!ta) return 'NO_EDITOR';
-                                                        ta.focus();
-                                                        ta.value = textToPost;
-                                                        ta.dispatchEvent(new Event('input', { bubbles: true }));
-                                                        ta.dispatchEvent(new Event('change', { bubbles: true }));
-                                                        return 'TYPED_TEXTAREA';
-                                                    }
-                                                    box.focus();
-                                                    document.execCommand('selectAll', false, null);
-                                                    document.execCommand('insertText', false, textToPost);
-                                                    box.dispatchEvent(new InputEvent('input', { bubbles: true, data: textToPost, inputType: 'insertText' }));
-                                                    return 'TYPED_RICH';
-                                                })();
-                                                """.trimIndent()
-                                            ) { typeRes ->
-                                                val cleanType = typeRes?.trim('"') ?: ""
-                                                if (cleanType == "NO_EDITOR") {
-                                                    if (!deferred.isCompleted) {
-                                                        deferred.complete(PostOutcome.GroupMinorError("تعذر فتح محرر الكتابة في الكروب"))
-                                                    }
-                                                    return@evaluateJavascript
-                                                }
-
-                                                mainH.postDelayed({
-                                                    view.evaluateJavascript(
-                                                        """
-                                                        (function() {
-                                                            var scope = document.querySelector('[role="dialog"]') || document;
-                                                            var btns = Array.from(scope.querySelectorAll('[role="button"], button, input[type="submit"]'));
-                                                            for (var k = 0; k < btns.length; k++) {
-                                                                var l0 = (btns[k].getAttribute('aria-label') || btns[k].innerText || '').trim();
-                                                                if (l0 === 'تم' || l0 === 'Done') {
-                                                                    btns[k].click();
-                                                                    break;
-                                                                }
-                                                            }
-                                                            var postBtns = Array.from(document.querySelectorAll('[role="button"], button, input[type="submit"]'));
-                                                            for (var i = 0; i < postBtns.length; i++) {
-                                                                var b = postBtns[i];
-                                                                var label = (b.getAttribute('aria-label') || b.innerText || b.value || '').trim();
-                                                                if (label === 'نشر' || label === 'Post') {
-                                                                    if (b.getAttribute('aria-disabled') === 'true' || b.disabled) {
-                                                                        return 'BTN_DISABLED';
-                                                                    }
-                                                                    b.click();
-                                                                    return 'CLICKED_POST';
-                                                                }
-                                                            }
-                                                            return 'NO_POST_BTN';
-                                                        })();
-                                                        """.trimIndent()
-                                                    ) { clickRes ->
-                                                        val cleanClick = clickRes?.trim('"') ?: ""
-                                                        if (cleanClick == "CLICKED_POST") {
-                                                            mainH.postDelayed({
-                                                                view.evaluateJavascript(
-                                                                    """
-                                                                    (function() {
-                                                                        var bodyTxt = document.body.innerText || '';
-                                                                        var isPending = bodyTxt.indexOf('موافقة المسؤول') !== -1 ||
-                                                                                        bodyTxt.indexOf('موافقة المشرف') !== -1 ||
-                                                                                        bodyTxt.indexOf('قيد المراجعة') !== -1 ||
-                                                                                        bodyTxt.indexOf('pending approval') !== -1 ||
-                                                                                        bodyTxt.indexOf('submitted for approval') !== -1;
-                                                                        var postUrl = '';
-                                                                        if (window.location.href && (window.location.href.indexOf('/posts/') !== -1 || window.location.href.indexOf('/permalink/') !== -1)) {
-                                                                            postUrl = window.location.href;
-                                                                        }
-                                                                        if (!postUrl) {
-                                                                            var links = Array.from(document.querySelectorAll('a[href*="/posts/"], a[href*="/permalink/"], a[href*="story_fbid="]'));
-                                                                            for (var i = 0; i < links.length; i++) {
-                                                                                var h = links[i].href || '';
-                                                                                if (h.indexOf('facebook.com') !== -1) {
-                                                                                    postUrl = h.split('?')[0];
-                                                                                    break;
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                        if (!postUrl && isPending) {
-                                                                            var base = window.location.href.split('?')[0].replace(/\/+$/, '');
-                                                                            if (base.indexOf('/groups/') !== -1) {
-                                                                                postUrl = base + '/my_pending_content';
-                                                                            }
-                                                                        }
-                                                                        return JSON.stringify({ pending: isPending, url: postUrl });
-                                                                    })();
-                                                                    """.trimIndent()
-                                                                ) { infoRaw ->
-                                                                    var extractedUrl = ""
-                                                                    var isPending = false
-                                                                    runCatching {
-                                                                        val unquoted = JSONObject("{\"v\":$infoRaw}").optString("v", "{}")
-                                                                        val obj = JSONObject(unquoted)
-                                                                        isPending = obj.optBoolean("pending", false)
-                                                                        extractedUrl = obj.optString("url", "")
-                                                                    }
-                                                                    if (!deferred.isCompleted) {
-                                                                        deferred.complete(
-                                                                            PostOutcome.Success(
-                                                                                postUrl = extractedUrl.ifBlank { normalizeBrowserUrl(targetMobileUrl) },
-                                                                                pendingApproval = isPending,
-                                                                                postedAnonymously = wasAnonEnabled
-                                                                            )
-                                                                        )
-                                                                    }
-                                                                }
-                                                            }, 5000L)
-                                                        } else {
-                                                            if (!deferred.isCompleted) {
-                                                                deferred.complete(PostOutcome.GroupMinorError("تعذر الضغط على زر النشر ($cleanClick)"))
-                                                            }
-                                                        }
-                                                    }
-                                                }, 2000L)
-                                            }
-                                        }, if (wasAnonEnabled) 1400L else 600L)
-                                    }
-                                }, 1800L)
-                            }
-                        }, 2500L)
-                    }
+                    mainHandler.postDelayed({
+                        if (stepHandled) return@postDelayed
+                        runSmartComposerJs(wv, postText, imagePath, isPage, pageName, 0) { ok, msg ->
+                            finishOnce(ok, msg)
+                        }
+                    }, 3200)
                 }
             }
-            wv.loadUrl(targetMobileUrl)
-            deferred.await()
+
+            wv.loadUrl(mobileTargetUrl)
+        }
+    }
+
+    private fun runSmartComposerJs(
+        wv: WebView,
+        postText: String,
+        imagePath: String,
+        isPage: Boolean,
+        pageName: String,
+        retryCount: Int,
+        callback: (Boolean, String) -> Unit
+    ) {
+        val escapedText = JSONObject.quote(postText)
+        val escapedPageName = JSONObject.quote(pageName)
+        val hasImage = imagePath.isNotBlank() && File(imagePath).exists()
+
+        // الخطوة 1: البحث الشامل عبر TreeWalker عن مربع "اكتب شيئاً..." أو فتح المحرر مباشرة
+        val openComposerJs = """
+            (function() {
+                var bodyTxt = (document.body && document.body.innerText) ? document.body.innerText : '';
+                if (bodyTxt.indexOf('تسجيل الدخول إلى فيسبوك') !== -1 || bodyTxt.indexOf('Log into Facebook') !== -1) {
+                    return 'NOT_LOGGED_IN';
+                }
+
+                // إذا كان مربع الكتابة مفتوحاً بالفعل
+                var existingBox = document.querySelector('textarea[name="xc_message"], textarea, div[contenteditable="true"], div[role="textbox"]');
+                if (existingBox && existingBox.offsetParent !== null) {
+                    return 'BOX_READY';
+                }
+
+                // البحث الدقيق في كل العقد النصية بالصفحة عن عبارات فتح صندوق النشر
+                var phrases = [
+                    'اكتب شيئاً...',
+                    'اكتب شيئاً',
+                    'بم تفكر؟',
+                    'مشاركة فكرة...',
+                    'إنشاء منشور',
+                    'Write something...',
+                    'Write something',
+                    "What's on your mind"
+                ];
+
+                var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
+                var node;
+                while (node = walker.nextNode()) {
+                    var val = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+                    if (!val) continue;
+                    for (var i = 0; i < phrases.length; i++) {
+                        if (val === phrases[i] || val.indexOf(phrases[i]) !== -1) {
+                            var el = node.parentElement;
+                            if (!el) continue;
+                            // الصعود لأقرب عنصر تفاعلي أو حاوية الصندوق
+                            var clickable = el.closest('[role="button"], button, a, [tabindex], [data-sigil]') || el;
+                            clickable.scrollIntoView({block: 'center'});
+                            clickable.click();
+                            if (el !== clickable) el.click();
+                            return 'OPENED_COMPOSER:' + val;
+                        }
+                    }
+                }
+
+                // محاولة احتياطية عبر أزرار aria-label أو placeholder
+                var alt = document.querySelector('[aria-label*="اكتب"], [aria-label*="Write"], [aria-label*="منشور"], [placeholder*="اكتب"], [placeholder*="Write"]');
+                if (alt) {
+                    alt.click();
+                    return 'OPENED_ALT';
+                }
+
+                if (bodyTxt.indexOf('انضمام إلى المجموعة') !== -1 || bodyTxt.indexOf('Join group') !== -1) {
+                    return 'NEED_JOIN';
+                }
+
+                return 'NOT_FOUND';
+            })();
+        """.trimIndent()
+
+        wv.evaluateJavascript(openComposerJs) { res ->
+            val clean = res?.trim()?.removeSurrounding("\"") ?: ""
+            when {
+                clean == "NOT_LOGGED_IN" -> {
+                    callback(false, "الجلسة غير مسجلة الدخول داخل المتصفح الداخلي")
+                }
+                clean == "NEED_JOIN" -> {
+                    callback(false, "الحساب غير منضم لهذا الكروب (يتطلب انضمام أولاً)")
+                }
+                clean == "NOT_FOUND" -> {
+                    if (retryCount < 3) {
+                        // تمرير الصفحة قليلاً لتحميل عناصر React الكسولة ثم إعادة المحاولة
+                        wv.evaluateJavascript("window.scrollBy(0, 220);") {}
+                        mainHandler.postDelayed({
+                            runSmartComposerJs(wv, postText, imagePath, isPage, pageName, retryCount + 1, callback)
+                        }, 2200)
+                    } else {
+                        callback(false, "صندوق النشر غير متاح في هذا الكروب (قد يتطلب انضماماً أو موافقة)")
+                    }
+                }
+                else -> {
+                    // تم فتح المحرر؛ ننتظر 2.5 ثانية ليكتمل ظهور حقل النص وزر النشر
+                    mainHandler.postDelayed({
+                        fillAndSubmitPost(wv, escapedText, escapedPageName, isPage, hasImage, 0, callback)
+                    }, 2500)
+                }
+            }
+        }
+    }
+
+    private fun fillAndSubmitPost(
+        wv: WebView,
+        escapedText: String,
+        escapedPageName: String,
+        isPage: Boolean,
+        hasImage: Boolean,
+        attempt: Int,
+        callback: (Boolean, String) -> Unit
+    ) {
+        val fillJs = """
+            (function() {
+                var txt = $escapedText;
+                var box = document.querySelector('textarea[name="xc_message"], textarea, div[contenteditable="true"], div[role="textbox"]');
+                if (!box) return 'NO_INPUT';
+
+                box.focus();
+                if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
+                    var nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+                    if (nativeSetter) {
+                        nativeSetter.call(box, txt);
+                    } else {
+                        box.value = txt;
+                    }
+                    box.dispatchEvent(new Event('input', { bubbles: true }));
+                    box.dispatchEvent(new Event('change', { bubbles: true }));
+                } else {
+                    box.innerText = txt;
+                    box.dispatchEvent(new InputEvent('input', { bubbles: true, data: txt, inputType: 'insertText' }));
+                }
+
+                if ($hasImage) {
+                    var fileInp = document.querySelector('input[type="file"]');
+                    if (fileInp) fileInp.click();
+                }
+                return 'TEXT_FILLED';
+            })();
+        """.trimIndent()
+
+        wv.evaluateJavascript(fillJs) { fillRes ->
+            val state = fillRes?.trim()?.removeSurrounding("\"") ?: ""
+            if (state == "NO_INPUT") {
+                if (attempt < 3) {
+                    mainHandler.postDelayed({
+                        fillAndSubmitPost(wv, escapedText, escapedPageName, isPage, hasImage, attempt + 1, callback)
+                    }, 1800)
+                } else {
+                    callback(false, "فُتح الصندوق لكن لم يظهر حقل الكتابة (تحديث واجهة فيسبوك)")
+                }
+                return@evaluateJavascript
+            }
+
+            val waitBeforeClick = if (hasImage) 4000L else 1800L
+            mainHandler.postDelayed({
+                val submitJs = """
+                    (function() {
+                        var labels = ['نشر', 'Post', 'مشاركة', 'Share', 'Submit'];
+                        // أولاً: أزرار submit الصريحة
+                        var submitBtn = document.querySelector('button[type="submit"], input[type="submit"], button[name="view_post"]');
+                        if (submitBtn && !submitBtn.disabled) {
+                            submitBtn.click();
+                            return 'CLICKED_SUBMIT';
+                        }
+
+                        // ثانياً: البحث بالنص في الأزرار وعناصر role="button"
+                        var candidates = document.querySelectorAll('button, [role="button"], input[type="button"], div[tabindex="0"]');
+                        for (var i = 0; i < candidates.length; i++) {
+                            var el = candidates[i];
+                            var t = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
+                            if (labels.indexOf(t) !== -1) {
+                                if (el.getAttribute('aria-disabled') === 'true' || el.disabled) {
+                                    return 'BTN_DISABLED';
+                                }
+                                el.click();
+                                return 'CLICKED:' + t;
+                            }
+                        }
+                        return 'NO_POST_BTN';
+                    })();
+                """.trimIndent()
+
+                wv.evaluateJavascript(submitJs) { clickRes ->
+                    val cState = clickRes?.trim()?.removeSurrounding("\"") ?: ""
+                    when {
+                        cState == "BTN_DISABLED" -> {
+                            callback(false, "زر النشر معطّل (قد يكون النص فارغاً أو الكروب يفرض قيوداً)")
+                        }
+                        cState == "NO_POST_BTN" -> {
+                            callback(false, "تعذر العثور على زر (نشر) بعد كتابة المحتوى")
+                        }
+                        else -> {
+                            mainHandler.postDelayed({
+                                callback(true, "تم النشر بنجاح")
+                            }, 3500)
+                        }
+                    }
+                }
+            }, waitBeforeClick)
+        }
+    }
+
+    private fun recordResultAndScheduleNext(
+        campaignId: Int,
+        item: JSONObject,
+        success: Boolean,
+        detail: String,
+        delayMinSec: Int,
+        delayMaxSec: Int
+    ) {
+        val campaign = db.getAllCampaigns().find { it.id == campaignId } ?: return
+        val extra = JSONObject(campaign.extraJson)
+        val queue = extra.optJSONArray("queue") ?: JSONArray()
+        val history = extra.optJSONArray("history") ?: JSONArray()
+
+        if (queue.length() > 0) {
+            queue.remove(0)
         }
 
-        return pageResult ?: PostOutcome.GroupMinorError("انتهت مهلة تحميل صفحة الكروب")
+        val logEntry = JSONObject().apply {
+            put("target_name", item.optString("target_name", ""))
+            put("target_url", item.optString("target_url", ""))
+            put("account_name", item.optString("account_name", ""))
+            put("identity_label", item.optString("identity_label", ""))
+            put("success", success)
+            put("detail", detail)
+            put("timestamp", System.currentTimeMillis())
+        }
+        history.put(logEntry)
+
+        val newSent = campaign.sentCount + if (success) 1 else 0
+        val newFailed = campaign.failedCount + if (!success) 1 else 0
+
+        extra.put("queue", queue)
+        extra.put("history", history)
+
+        if (queue.length() == 0 || campaign.status != "running" || shouldAbortCurrent) {
+            extra.put("next_post_at_ms", 0L)
+            extra.put("chosen_wait_sec", 0)
+            extra.put("current_action_label", if (queue.length() == 0) "اكتملت الحملة ✅" else "")
+            val finalStatus = if (queue.length() == 0) "completed" else campaign.status
+            db.updateCampaignProgress(campaignId, finalStatus, newSent, newFailed, extra.toString())
+            if (queue.length() == 0) {
+                updateNotification("✅ اكتملت الحملة: نجح $newSent | فشل $newFailed")
+                isRunning = false
+                stopForeground(STOP_FOREGROUND_DETACH)
+                stopSelf()
+            }
+            return
+        }
+
+        // اختيار مدة انتظار عشوائية بالثواني بين الحد الأدنى والأقصى
+        val minS = delayMinSec.coerceAtLeast(5)
+        val maxS = delayMaxSec.coerceAtLeast(minS)
+        val waitSec = if (maxS > minS) Random.nextInt(minS, maxS + 1) else minS
+        val nextPostAtMs = System.currentTimeMillis() + (waitSec * 1000L)
+
+        extra.put("next_post_at_ms", nextPostAtMs)
+        extra.put("chosen_wait_sec", waitSec)
+        extra.put("current_action_label", "")
+
+        db.updateCampaignProgress(campaignId, "running", newSent, newFailed, extra.toString())
+
+        val minPart = waitSec / 60
+        val secPart = waitSec % 60
+        updateNotification("⏳ المنشور التالي بعد ${String.format("%02d:%02d", minPart, secPart)} | نجح: $newSent")
+
+        mainHandler.postDelayed({
+            processNextInCampaign(campaignId)
+        }, waitSec * 1000L)
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
+            val channel = NotificationChannel(
                 CHANNEL_ID,
-                "محرك النشر التلقائي",
+                "حملات النشر التلقائي",
                 NotificationManager.IMPORTANCE_LOW
             )
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(ch)
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(channel)
         }
     }
 
     private fun buildNotification(text: String): Notification {
+        val openIntent = Intent(this, CampaignsActivity::class.java)
+        val pi = PendingIntent.getActivity(
+            this, 0, openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("AutoFB — النشر الطابوري")
+            .setContentTitle("AutoFB - النشر التلقائي")
             .setContentText(text)
-            .setSmallIcon(R.drawable.ic_app_logo)
+            .setSmallIcon(android.R.drawable.ic_menu_send)
+            .setContentIntent(pi)
             .setOngoing(true)
             .build()
     }
 
     private fun updateNotification(text: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIF_ID, buildNotification(text))
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
-
     override fun onDestroy() {
-        serviceScope.cancel()
+        isRunning = false
+        mainHandler.removeCallbacksAndMessages(null)
+        try {
+            hiddenWebView?.let { windowManager?.removeView(it) }
+            hiddenWebView?.destroy()
+        } catch (_: Exception) {
+        }
         super.onDestroy()
     }
 }
