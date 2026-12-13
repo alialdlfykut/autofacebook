@@ -5,7 +5,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.TextView
@@ -25,9 +24,8 @@ class GroupScraperActivity : AppCompatActivity() {
     private lateinit var btnStartScroll: MaterialButton
 
     private val handler = Handler(Looper.getMainLooper())
-    private val collectedGroups = linkedMapOf<String, Pair<String, String>>() // slug -> (cleanUrl, originalName)
+    private val collectedGroups = linkedMapOf<String, String>() // cleanUrl -> originalName
     private var accountId: Long = -1L
-    private var accountCategory: String = "كروبات الحساب"
     private var isScraping = false
     private var finished = false
     private var noNewCount = 0
@@ -38,20 +36,14 @@ class GroupScraperActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_group_scraper)
 
-        db = LocalDbHelper.getInstance(this)
+        db = LocalDbHelper(this)
         accountId = intent.getLongExtra("account_id", -1L)
-
-        // إذا لم يُمرّر account_id أو كان غير موجود، نستخدم أول حساب متاح تلقائياً
-        val acc = (if (accountId > 0L) db.getAccountById(accountId) else null)
-            ?: db.getAllAccounts().firstOrNull()
-
+        val acc = db.getAccountById(accountId)
         if (acc == null) {
-            Toast.makeText(this, "⚠️ لا توجد حسابات محفوظة في التطبيق. أضف حساباً أولاً.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "الحساب غير موجود.", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
-        accountId = acc.id
-        accountCategory = acc.name
 
         tvStatus = findViewById(R.id.tvScraperStatus)
         tvCount = findViewById(R.id.tvFoundCount)
@@ -60,6 +52,7 @@ class GroupScraperActivity : AppCompatActivity() {
 
         btnStartScroll.setOnClickListener {
             if (isScraping) {
+                // إيقاف التمرير مؤقتاً بدون إغلاق المتصفح
                 isScraping = false
                 handler.removeCallbacksAndMessages(null)
                 btnStartScroll.text = "▶️ سحب"
@@ -75,16 +68,16 @@ class GroupScraperActivity : AppCompatActivity() {
 
         tvStatus.text = "⏳ جاري فتح قائمة مجموعات (${acc.name})..."
 
+        // حقن الجلسة على نطاق فيسبوك الكامل (سطح المكتب + الموبايل)
         val cm = CookieManager.getInstance()
         cm.removeAllCookies(null)
         cm.flush()
         cm.setAcceptCookie(true)
         acc.cookies.split(";").forEach { part ->
             val trimmed = part.trim()
-            if (trimmed.contains("=")) {
-                cm.setCookie("https://.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
-                cm.setCookie("https://www.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
-                cm.setCookie("https://m.facebook.com", "$trimmed; Domain=.facebook.com; Path=/")
+            if (trimmed.isNotEmpty()) {
+                cm.setCookie("https://www.facebook.com", trimmed)
+                cm.setCookie("https://m.facebook.com", trimmed)
             }
         }
         cm.flush()
@@ -92,24 +85,21 @@ class GroupScraperActivity : AppCompatActivity() {
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            databaseEnabled = true
             useWideViewPort = true
             loadWithOverviewMode = true
             builtInZoomControls = true
             displayZoomControls = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            userAgentString =
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            // متصفح سطح مكتب لضمان ظهور روابط وأسماء الكروبات الحقيقية
+            userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         }
-        cm.setAcceptThirdPartyCookies(webView, true)
 
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (finished) return
                 val u = url.orEmpty().lowercase()
-                if (u.contains("login.php") || u.contains("/login") || u.contains("checkpoint")) {
-                    tvStatus.text = "⚠️ الجلسة منتهية أو تطلب تحققاً أمنياً! حدّث الحساب من قسم الحسابات."
+                if (u.contains("login") || u.contains("checkpoint")) {
+                    tvStatus.text = "⚠️ الجلسة منتهية أو تطلب تحققاً أمنياً!"
                     return
                 }
                 if (!autoStarted) {
@@ -131,17 +121,6 @@ class GroupScraperActivity : AppCompatActivity() {
         tvStatus.text = "🔄 جاري التمرير التلقائي وسحب الكروبات..."
         handler.removeCallbacksAndMessages(null)
         runScrollAndExtractStep()
-    }
-
-    private fun extractSlugAndUrl(rawUrl: String): Pair<String, String>? {
-        val regex = Regex("""/groups/([^/?&#\s]+)""", RegexOption.IGNORE_CASE)
-        val slug = regex.find(rawUrl)?.groupValues?.getOrNull(1)?.trim() ?: return null
-        val bad = setOf(
-            "joins", "feed", "discover", "create", "search", "notifications",
-            "category", "posts", "permalink", "members", "events", "files", "media"
-        )
-        if (slug.lowercase() in bad) return null
-        return slug to "https://www.facebook.com/groups/$slug/"
     }
 
     private fun runScrollAndExtractStep() {
@@ -203,12 +182,13 @@ class GroupScraperActivity : AppCompatActivity() {
                     if (cleanName.length >= 2 && !seen[slugLower]) {
                         seen[slugLower] = true;
                         out.push({
-                            url: 'https://www.facebook.com/groups/' + slug + '/',
+                            url: 'https://m.facebook.com/groups/' + slug,
                             name: cleanName
                         });
                     }
                 }
 
+                // تمرير الصفحة للأسفل لجلب بقية المجموعات
                 window.scrollBy(0, 1400);
                 return JSON.stringify(out);
             })();
@@ -224,11 +204,10 @@ class GroupScraperActivity : AppCompatActivity() {
                 val arr = JSONArray(cleanJson)
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
-                    val parsed = extractSlugAndUrl(obj.optString("url")) ?: continue
-                    val (slug, cleanUrl) = parsed
+                    val u = LocalDbHelper.normalizeGroupUrl(obj.optString("url")) ?: continue
                     val n = obj.optString("name").trim()
-                    if (n.length >= 2 && !collectedGroups.containsKey(slug)) {
-                        collectedGroups[slug] = cleanUrl to n
+                    if (n.length >= 2 && !collectedGroups.containsKey(u)) {
+                        collectedGroups[u] = n
                     }
                 }
             } catch (_: Exception) {
@@ -244,6 +223,7 @@ class GroupScraperActivity : AppCompatActivity() {
             }
 
             if (noNewCount >= 4) {
+                // التوقف عند نهاية القائمة بدون إغلاق المتصفح أبداً
                 isScraping = false
                 btnStartScroll.text = "▶️ سحب"
                 tvStatus.text = if (afterSize > 0) {
@@ -263,13 +243,13 @@ class GroupScraperActivity : AppCompatActivity() {
         finished = true
         isScraping = false
         handler.removeCallbacksAndMessages(null)
-        for ((slug, pair) in collectedGroups) {
-            val (cleanUrl, name) = pair
-            db.insertOrUpdateGroup(slug, name, cleanUrl, accountCategory)
+        var added = 0
+        for ((url, name) in collectedGroups) {
+            if (db.addGroup(accountId, url, name, "account")) added++
         }
         Toast.makeText(
             this,
-            "✅ تم حفظ ${collectedGroups.size} كروب بنجاح",
+            "✅ تم حفظ $added كروب جديد (إجمالي المسحوب بدون تكرار: ${collectedGroups.size})",
             Toast.LENGTH_LONG
         ).show()
         finish()
