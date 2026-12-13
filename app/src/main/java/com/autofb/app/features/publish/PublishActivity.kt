@@ -53,7 +53,8 @@ class PublishActivity : AppCompatActivity() {
     private lateinit var etTitle: EditText
     private lateinit var etPostText: EditText
     private var etLinkUrl: EditText? = null
-    private lateinit var etInterval: EditText
+    private lateinit var etIntervalMin: EditText
+    private lateinit var etIntervalMax: EditText
     private lateinit var tvPublishSummary: TextView
     private var llMediaList: LinearLayout? = null
     private lateinit var accountsCardsContainer: LinearLayout
@@ -141,8 +142,10 @@ class PublishActivity : AppCompatActivity() {
         etPostText = findViewById<EditText?>(R.id.etPostText)
             ?: EditText(this).apply { hint = "اكتب نص المنشور هنا..." }
         etLinkUrl = findViewById(R.id.etLinkUrl)
-        etInterval = findViewById<EditText?>(R.id.etIntervalMin)
+        etIntervalMin = findViewById<EditText?>(R.id.etIntervalMin)
             ?: EditText(this).apply { setText("2") }
+        etIntervalMax = findViewById<EditText?>(R.id.etIntervalMax)
+            ?: EditText(this).apply { setText("4") }
         tvPublishSummary = findViewById<TextView?>(R.id.tvPublishSummary)
             ?: TextView(this)
         llMediaList = findViewById(R.id.llMediaList)
@@ -158,7 +161,6 @@ class PublishActivity : AppCompatActivity() {
         btnTabPost3?.setOnClickListener { switchPostVariant(2) }
         updateTabButtonsStyle()
 
-        // إضافة بطاقة تفعيل النشر كمجهول الهوية فوق حاوية الحسابات مباشرة
         val existingContainer = findViewById<LinearLayout?>(R.id.llAccountsSelection)
         val parentForAnonymous = existingContainer?.parent as? ViewGroup
         if (parentForAnonymous != null) {
@@ -715,8 +717,13 @@ class PublishActivity : AppCompatActivity() {
 
                 session.applyServerPayload(code, authRes)
 
-                val intervalMins = etInterval.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 2
-                val intervalSec = (intervalMins * 60).coerceAtLeast(15)
+                val rawMin = etIntervalMin.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: 2
+                val rawMax = etIntervalMax.text.toString().trim().toIntOrNull()?.coerceAtLeast(1) ?: rawMin
+                val minMins = minOf(rawMin, rawMax)
+                val maxMins = maxOf(rawMin, rawMax)
+                val minSec = (minMins * 60).coerceAtLeast(15)
+                val maxSec = (maxMins * 60).coerceAtLeast(minSec)
+
                 val title = etTitle.text.toString().trim().ifEmpty { "حملة نشر (${readyAccounts.size} حسابات)" }
 
                 val initialTasks = buildInitialTasksJson(readyAccounts, groups, allowPages)
@@ -725,6 +732,8 @@ class PublishActivity : AppCompatActivity() {
                     put("add_group_name", cbAddGroupName?.isChecked ?: false)
                     put("anti_spam", cbAntiSpam?.isChecked ?: true)
                     put("anonymous_post", isAnonymousPostEnabled)
+                    put("interval_min_sec", minSec)
+                    put("interval_max_sec", maxSec)
                     val variantsJson = JSONArray()
                     postVariants.filter { it.trim().isNotEmpty() }.forEach { variantsJson.put(it.trim()) }
                     put("variants", variantsJson)
@@ -734,7 +743,7 @@ class PublishActivity : AppCompatActivity() {
                     title = title,
                     postText = finalPostText,
                     mediaPaths = selectedMediaUris,
-                    intervalSeconds = intervalSec,
+                    intervalSeconds = minSec,
                     extraJson = extraObj.toString()
                 )
 
@@ -748,7 +757,7 @@ class PublishActivity : AppCompatActivity() {
                     putExtra(PublishForegroundService.EXTRA_CAMPAIGN_ID, campaignId)
                     putExtra(PublishForegroundService.EXTRA_POST_TEXT, finalPostText)
                     putStringArrayListExtra(PublishForegroundService.EXTRA_MEDIA_URIS, ArrayList(selectedMediaUris))
-                    putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, intervalSec)
+                    putExtra(PublishForegroundService.EXTRA_INTERVAL_SEC, minSec)
                 }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -759,7 +768,7 @@ class PublishActivity : AppCompatActivity() {
 
                 Toast.makeText(
                     this@PublishActivity,
-                    "🚀 تم حفظ الحملة وبدأ النشر (${initialTasks.length()} مهمة بالطابور)",
+                    "🚀 تم حفظ الحملة وبدأ النشر (${initialTasks.length()} مهمة | فاصل $minMins–$maxMins د)",
                     Toast.LENGTH_LONG
                 ).show()
 
