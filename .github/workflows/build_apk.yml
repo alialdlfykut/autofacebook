@@ -21,15 +21,18 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Ensure Fixed Keystore Exists
+      - name: Check signing secrets
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ ! -f app/autofb.jks ]; then
-            keytool -genkey -v -keystore app/autofb.jks -alias autofb -keyalg RSA -keysize 2048 -validity 10000 -storepass autofb123456 -keypass autofb123456 -dname "CN=AutoFB, OU=App, O=AutoFB, L=Kut, ST=Wasit, C=IQ"
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add app/autofb.jks
-            git commit -m "Save permanent signing keystore for seamless updates"
-            git push
+            echo "::error::app/autofb.jks is missing. Restore the original keystore; generating a new one breaks updates for installed users."
+            exit 1
+          fi
+          if [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Set KEYSTORE_PASSWORD and KEY_PASSWORD in GitHub repo Settings > Secrets and variables > Actions."
+            exit 1
           fi
 
       - name: Setup Gradle
@@ -37,22 +40,25 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build Signed APK
-        run: gradle assembleDebug -PappVersionCode=${{ github.run_number }}
+      - name: Build Signed Release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleRelease -PappVersionCode=${{ github.run_number }}
 
       - name: Publish Direct Download Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: AutoFacebook v1.0.${{ github.run_number }}
-          files: app/build/outputs/apk/debug/app-debug.apk
+          files: app/build/outputs/apk/release/app-release.apk
 
       - name: Notify HuggingFace Server Automatically
         env:
           UPDATE_SECRET: ${{ secrets.UPDATE_SECRET }}
         run: |
           VER="1.0.${{ github.run_number }}"
-          DL_URL="https://github.com/${{ github.repository }}/releases/download/v${VER}/app-debug.apk"
+          DL_URL="https://github.com/${{ github.repository }}/releases/download/v${VER}/app-release.apk"
           echo "Direct APK URL: $DL_URL"
           if [ -n "$UPDATE_SECRET" ]; then
             curl -s -X POST "https://alialdlfy1-arabic-books.hf.space/api/admin/set_update" \
