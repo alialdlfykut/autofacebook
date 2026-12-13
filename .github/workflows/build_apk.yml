@@ -40,7 +40,15 @@ jobs:
       - name: Build Signed APK
         run: gradle assembleDebug -PappVersionCode=${{ github.run_number }}
 
+      - name: Upload Test APK
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoFacebook-TEST
+          path: app/build/outputs/apk/debug/app-debug.apk
+
       - name: Publish Direct Download Release
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
@@ -48,6 +56,7 @@ jobs:
           files: app/build/outputs/apk/debug/app-debug.apk
 
       - name: Notify HuggingFace Server Automatically
+        if: github.ref == 'refs/heads/main'
         env:
           UPDATE_SECRET: ${{ secrets.UPDATE_SECRET }}
         run: |
