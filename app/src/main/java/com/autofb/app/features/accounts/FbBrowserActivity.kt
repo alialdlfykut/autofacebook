@@ -118,23 +118,6 @@ class FbBrowserActivity : AppCompatActivity() {
         }
         root.addView(progressBar)
 
-        val cm = CookieManager.getInstance()
-        cm.setAcceptCookie(true)
-        cm.removeAllCookies(null)
-        cm.flush()
-
-        if (account != null && account.cookies.isNotBlank()) {
-            account.cookies.split(";").forEach { rawCookie ->
-                val pair = rawCookie.trim()
-                if (pair.contains("=")) {
-                    cm.setCookie("https://.facebook.com", "$pair; Domain=.facebook.com; Path=/")
-                    cm.setCookie("https://www.facebook.com", "$pair; Domain=.facebook.com; Path=/")
-                    cm.setCookie("https://m.facebook.com", "$pair; Domain=.facebook.com; Path=/")
-                }
-            }
-            cm.flush()
-        }
-
         webView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -192,8 +175,13 @@ class FbBrowserActivity : AppCompatActivity() {
                     if (account != null) {
                         val latestCookies = CookieManager.getInstance().getCookie("https://m.facebook.com")
                             ?: CookieManager.getInstance().getCookie("https://www.facebook.com")
+                        val safeName = if (FbLoginActivity.isInvalidAccountTitle(account.name)) {
+                            "حساب فيسبوك (${account.fbUserId})"
+                        } else {
+                            account.name
+                        }
                         if (!latestCookies.isNullOrBlank() && latestCookies.contains("c_user=")) {
-                            db.upsertAccount(account.fbUserId, account.name, latestCookies)
+                            db.upsertAccount(account.fbUserId, safeName, latestCookies)
                         }
                         if (FbLoginActivity.isInvalidAccountTitle(account.name)) {
                             val pageTitle = (view?.title ?: "")
@@ -210,7 +198,10 @@ class FbBrowserActivity : AppCompatActivity() {
             }
         }
 
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(webView, true)
+
         root.addView(webView)
         setContentView(root)
 
@@ -224,10 +215,25 @@ class FbBrowserActivity : AppCompatActivity() {
             }
         })
 
-        if (account == null) {
-            Toast.makeText(this, "تنبيه: لا يوجد حساب محفوظ، سيتم فتح الصفحة العامة.", Toast.LENGTH_SHORT).show()
+        // انتظار اكتمال المسح تماماً قبل حقن كوكيز الحساب ثم فتح الرابط
+        cm.removeAllCookies {
+            if (account != null && account.cookies.isNotBlank()) {
+                account.cookies.split(";").forEach { rawCookie ->
+                    val pair = rawCookie.trim()
+                    if (pair.contains("=")) {
+                        cm.setCookie("https://.facebook.com", "$pair; Domain=.facebook.com; Path=/")
+                        cm.setCookie("https://www.facebook.com", "$pair; Domain=.facebook.com; Path=/")
+                        cm.setCookie("https://m.facebook.com", "$pair; Domain=.facebook.com; Path=/")
+                    }
+                }
+            } else {
+                Toast.makeText(this, "تنبيه: لا يوجد حساب محفوظ، سيتم فتح الصفحة العامة.", Toast.LENGTH_SHORT).show()
+            }
+            cm.flush()
+            webView.postDelayed({
+                webView.loadUrl(startUrl)
+            }, 350L)
         }
-        webView.loadUrl(startUrl)
     }
 
     override fun onDestroy() {
