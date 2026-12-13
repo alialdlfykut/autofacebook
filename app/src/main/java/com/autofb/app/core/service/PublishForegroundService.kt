@@ -342,21 +342,29 @@ class PublishForegroundService : Service() {
         if (postText.isBlank()) {
             return PostOutcome.GroupMinorError("نص المنشور فارغ (الوسائط وحدها غير مدعومة بعد)")
         }
-        val targetUrl = if (group.url.startsWith("http")) {
-            group.url.replace("www.facebook.com", "mbasic.facebook.com")
-                .replace("m.facebook.com", "mbasic.facebook.com")
-        } else {
-            "https://mbasic.facebook.com/groups/${group.groupId}"
+        // فيسبوك صار يرد على mbasic أحياناً بصفحة "متصفح غير مدعوم"،
+        // فنجرّب المضيفات بالتسلسل: mbasic ثم m ثم www.
+        val slug = group.groupId.ifBlank {
+            group.url.substringAfter("/groups/").substringBefore("/").substringBefore("?")
         }
+        val hostUrls = listOf(
+            "https://mbasic.facebook.com/groups/$slug",
+            "https://m.facebook.com/groups/$slug",
+            "https://www.facebook.com/groups/$slug"
+        )
+        var hostIndex = 0
+        var lastDiag = ""
 
         // إصلاح جوهري: النسخة القديمة كانت تحسم النتيجة من أول onPageFinished
         // (غالباً صفحة تحويل/وسيطة) فترجع NO_BOX فوراً، وزر الإرسال كان أول
         // زر submit بالصفحة لا زر نموذج النشر نفسه. الآن ننتظر ونعيد الفحص
         // دورياً حتى يظهر صندوق النشر فعلاً أو تنتهي المهلة.
-        val pageResult = withTimeoutOrNull(45_000L) {
+        var submittedOutsideTimeout = false
+        val pageResult = withTimeoutOrNull(90_000L) {
             val deferred = CompletableDeferred<PostOutcome>()
             var submitted = false
             var composerLinkTried = false
+            var pollScheduled = false
             val handler = Handler(Looper.getMainLooper())
             val quotedText = org.json.JSONObject.quote(postText)
             val pageIdVal = identity.pageId ?: ""
@@ -365,11 +373,40 @@ class PublishForegroundService : Service() {
                 if (!deferred.isCompleted) deferred.complete(outcome)
             }
 
+            // سلسلة فحص واحدة فقط: onPageFinished والفحص الاحتياطي كانا
+            // يبدآن سلسلتين متوازيتين، فيمكن تنفيذ JS مرتين والضغط على
+            // زر النشر مرتين (منشور مكرر).
+            lateinit var schedulePoll: (Long) -> Unit
+
+            var pollCount = 0
+            fun switchHost(): Boolean {
+                if (hostIndex >= hostUrls.lastIndex) return false
+                hostIndex++
+                wv.settings.userAgentString = if (hostUrls[hostIndex].contains("www.")) {
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                } else {
+                    "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+                }
+                composerLinkTried = false
+                pollCount = 0
+                wv.loadUrl(hostUrls[hostIndex])
+                schedulePoll(3000L)
+                return true
+            }
+
             fun poll() {
                 if (deferred.isCompleted || submitted) return
+                pollCount++
                 val js = """
                     (function() {
-                        var bodyTxt = (document.body ? (document.body.innerText || '') : '').toLowerCase();
+                        var rawBody = document.body ? (document.body.innerText || '') : '';
+                        var bodyTxt = rawBody.toLowerCase();
+                        if (bodyTxt.indexOf('غير مدعوم') !== -1 || bodyTxt.indexOf('unsupported browser') !== -1 ||
+                            bodyTxt.indexOf('browser is not supported') !== -1) {
+                            return 'UNSUPPORTED:' + location.href;
+                        }
+                        var diag = location.href + ' | ' + (document.title || '') + ' | ' +
+                            rawBody.replace(/\s+/g, ' ').substring(0, 140);
                         if (bodyTxt.indexOf('تم حظرك') !== -1 || bodyTxt.indexOf("you're temporarily blocked") !== -1 ||
                             bodyTxt.indexOf('account has been locked') !== -1 || bodyTxt.indexOf('تم قفل حسابك') !== -1) {
                             return 'FATAL_BAN';
@@ -397,12 +434,30 @@ class PublishForegroundService : Service() {
                                     return 'COMPOSER_LINK:' + links[j].href;
                                 }
                             }
-                            return 'NO_BOX_YET:' + location.href;
+                            var ce = document.querySelector('div[contenteditable="true"][role="textbox"], div[contenteditable="true"]');
+                            if (ce) {
+                                ce.focus();
+                                document.execCommand('selectAll', false, null);
+                                document.execCommand('insertText', false, $quotedText);
+                                ce.dispatchEvent(new Event('input', {bubbles: true}));
+                                return 'CE_FILLED';
+                            }
+                            var clickables = document.querySelectorAll('div[role="button"], span[role="button"], a[href]');
+                            for (var k = 0; k < clickables.length; k++) {
+                                var ct = (clickables[k].innerText || '').trim().toLowerCase();
+                                if (ct.indexOf('اكتب شي') !== -1 || ct.indexOf('write something') !== -1 ||
+                                    ct.indexOf('إنشاء منشور') !== -1 || ct.indexOf('create a post') !== -1 ||
+                                    ct.indexOf('create post') !== -1) {
+                                    clickables[k].click();
+                                    return 'WRITE_CLICKED';
+                                }
+                            }
+                            return 'NO_BOX_YET:' + diag;
                         }
                         var form = ta.closest('form');
                         var btn = form ? form.querySelector(
                             'input[name="view_post"], input[type="submit"], button[type="submit"]') : null;
-                        if (!btn) return 'NO_BOX_YET:' + location.href;
+                        if (!btn) return 'NO_BOX_YET:' + diag;
                         var pid = "$pageIdVal";
                         if (form && pid.length > 0) {
                             var avInput = form.querySelector('input[name="av"]');
@@ -429,6 +484,7 @@ class PublishForegroundService : Service() {
                             complete(PostOutcome.AccountFatalError("تم رصد حظر أو تقييد نشر على الحساب"))
                         cleanRes == "SUBMITTED" -> {
                             submitted = true
+                            submittedOutsideTimeout = true
                             // لا نعلن نجاحاً فوراً: ننتظر تحميل ما بعد الإرسال
                             // ونفحص إن ظهر حظر/خطأ، وإلا نعتبره مُرسلاً.
                             handler.postDelayed({
@@ -446,14 +502,62 @@ class PublishForegroundService : Service() {
                                 }
                             }, 5000L)
                         }
+                        cleanRes.startsWith("UNSUPPORTED:") -> {
+                            lastDiag = cleanRes
+                            if (!switchHost()) {
+                                complete(PostOutcome.GroupMinorError(
+                                    "فيسبوك يرفض المتصفح على كل المضيفات (غير مدعوم) — حدّث جلسة الحساب من التطبيق"))
+                            }
+                        }
+                        cleanRes == "CE_FILLED" -> {
+                            handler.postDelayed({
+                                wv.evaluateJavascript(
+                                    "(function(){var bs=document.querySelectorAll('div[role=\"button\"],button');" +
+                                    "for(var i=0;i<bs.length;i++){var tx=(bs[i].innerText||'').trim();" +
+                                    "if(tx==='نشر'||tx==='Post'||tx==='Publier'){bs[i].click();return 'SUBMITTED';}}" +
+                                    "return 'NO_POST_BTN';})();"
+                                ) { res3 ->
+                                    val c3 = res3?.trim()?.trim('"') ?: ""
+                                    if (c3 == "SUBMITTED") {
+                                        submitted = true
+                                        submittedOutsideTimeout = true
+                                        handler.postDelayed({ complete(PostOutcome.Success) }, 5000L)
+                                    } else {
+                                        lastDiag = "امتلأ صندوق النشر لكن زر النشر غير ظاهر"
+                                        schedulePoll(2000L)
+                                    }
+                                }
+                            }, 1500L)
+                        }
+                        cleanRes == "WRITE_CLICKED" -> schedulePoll(2500L)
                         cleanRes.startsWith("COMPOSER_LINK:") && !composerLinkTried -> {
                             composerLinkTried = true
                             val link = cleanRes.removePrefix("COMPOSER_LINK:")
                             if (link.startsWith("http")) wv.loadUrl(link)
-                            handler.postDelayed({ poll() }, 2500L)
+                            schedulePoll(2500L)
                         }
-                        else -> handler.postDelayed({ poll() }, 2000L)
+                        else -> {
+                            if (cleanRes.startsWith("NO_BOX_YET:")) {
+                                lastDiag = cleanRes.removePrefix("NO_BOX_YET:")
+                            }
+                            // ~16 ثانية بدون صندوق على هذا المضيف: جرّب التالي
+                            if (pollCount >= 8 && switchHost()) {
+                                // تم التبديل
+                            } else {
+                                schedulePoll(2000L)
+                            }
+                        }
                     }
+                }
+            }
+
+            schedulePoll = { delayMs: Long ->
+                if (!pollScheduled && !deferred.isCompleted && !submitted) {
+                    pollScheduled = true
+                    handler.postDelayed({
+                        pollScheduled = false
+                        poll()
+                    }, delayMs)
                 }
             }
 
@@ -464,17 +568,23 @@ class PublishForegroundService : Service() {
                         complete(PostOutcome.AccountFatalError("انتهت صلاحية الجلسة أو الحساب مقيد (Checkpoint)"))
                         return
                     }
-                    if (!submitted) handler.postDelayed({ poll() }, 1200L)
+                    if (!submitted) schedulePoll(1200L)
                 }
             }
-            wv.loadUrl(targetUrl)
+            wv.loadUrl(hostUrls[0])
             // فحص احتياطي حتى لو تأخر onPageFinished
-            handler.postDelayed({ poll() }, 4000L)
+            schedulePoll(4000L)
             deferred.await()
         }
 
+        if (pageResult == null && submittedOutsideTimeout) {
+            // أُرسل النموذج فعلاً لكن انتهت المهلة قبل فحص ما بعد الإرسال:
+            // لا نسجّله فشلاً حتى لا تُعاد المحاولة فيتكرر المنشور.
+            return PostOutcome.Success
+        }
         return pageResult ?: PostOutcome.GroupMinorError(
-            "صندوق النشر غير متاح في هذا الكروب (لم يظهر نموذج النشر خلال المهلة — تحقق من العضوية وصلاحية النشر)"
+            "صندوق النشر غير متاح في هذا الكروب (لم يظهر نموذج النشر خلال المهلة — تحقق من العضوية وصلاحية النشر)" +
+                if (lastDiag.isNotBlank()) " | تشخيص: $lastDiag" else ""
         )
     }
 
@@ -517,4 +627,3 @@ class PublishForegroundService : Service() {
         super.onDestroy()
     }
 }
-
