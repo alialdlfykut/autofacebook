@@ -66,7 +66,7 @@ class SessionManager(context: Context) {
         }
 
         val editor = prefs.edit()
-            .putString("sub_code", cleanCode)
+            .putString("sub_code", CookieCrypto.encrypt(cleanCode))
             .putString("customer_name", customerName)
             .putString("plan_code", planCode)
             .putString("plan_name", planName)
@@ -91,7 +91,15 @@ class SessionManager(context: Context) {
         lastVerifiedAtMs = System.currentTimeMillis()
     }
 
-    fun getCode(): String = prefs.getString("sub_code", "") ?: ""
+    fun getCode(): String {
+        val stored = prefs.getString("sub_code", "") ?: ""
+        val plain = CookieCrypto.decryptOrPlaintext(stored)
+        if (stored.isNotEmpty() && !CookieCrypto.isEncrypted(stored) && plain.isNotEmpty()) {
+            // ترحيل الكود القديم النصي إلى مشفّر
+            prefs.edit().putString("sub_code", CookieCrypto.encrypt(plain)).apply()
+        }
+        return plain
+    }
 
     fun getSubscriptionCode(): String = getCode()
 
