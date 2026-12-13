@@ -37,6 +37,25 @@ class FbLoginActivity : AppCompatActivity() {
 
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+        fun isInvalidAccountTitle(raw: String): Boolean {
+            val s = raw.trim().lowercase()
+            if (s.length < 2) return true
+            val blocked = listOf(
+                "إدارة الملف الشخصي",
+                "ادارة الملف الشخصي",
+                "الملف الشخصي",
+                "manage profile",
+                "profile",
+                "facebook",
+                "فيسبوك",
+                "غير مدعوم",
+                "unsupported",
+                "log in",
+                "تسجيل الدخول"
+            )
+            return blocked.any { s == it || s.contains("إدارة الملف الشخصي") || s.contains("ادارة الملف الشخصي") || s.contains("manage profile") }
+        }
     }
 
     private lateinit var webView: WebView
@@ -137,7 +156,7 @@ class FbLoginActivity : AppCompatActivity() {
                         capturedUserId = uid
                         capturedCookies = rawCookie
                         stage = "profile"
-                        tvStatus.text = "تم التقاط الجلسة.. جاري استخراج الاسم والصفحات المرتبطة..."
+                        tvStatus.text = "تم التقاط الجلسة.. جاري استخراج الاسم الحقيقي والصفحات المرتبطة..."
                         webView.loadUrl("https://www.facebook.com/me")
                     } else if (currentUrl.contains("checkpoint")) {
                         tvStatus.text = "⚠️ الحساب يتطلب تأكيد أمان (Checkpoint)، أكمل التحقق للمتابعة"
@@ -155,19 +174,66 @@ class FbLoginActivity : AppCompatActivity() {
                         webView.evaluateJavascript(
                             """
                             (function() {
-                                var t = document.title || '';
-                                t = t.replace('| Facebook', '').replace('- Facebook', '').replace(/^\(\d+\)\s*/, '').trim();
-                                var h = document.querySelector('h1');
-                                var best = (h && h.innerText && h.innerText.trim().length > 1) ? h.innerText.trim() : t;
-                                if (!best || best.indexOf('غير مدعوم') !== -1 || best.toLowerCase().indexOf('unsupported') !== -1 || best === 'Facebook') {
-                                    best = '';
+                                function isBad(s) {
+                                    if (!s) return true;
+                                    var low = s.trim().toLowerCase();
+                                    if (low.length < 2 || low.length > 65) return true;
+                                    var badList = [
+                                        'إدارة الملف الشخصي', 'ادارة الملف الشخصي', 'الملف الشخصي',
+                                        'manage profile', 'profile', 'facebook', 'فيسبوك',
+                                        'غير مدعوم', 'unsupported', 'الإشعارات', 'notifications', 'القائمة', 'menu'
+                                    ];
+                                    for (var k = 0; k < badList.length; k++) {
+                                        if (low === badList[k] || low.indexOf('إدارة الملف الشخصي') !== -1 || low.indexOf('manage profile') !== -1) {
+                                            return true;
+                                        }
+                                    }
+                                    return false;
                                 }
-                                AndroidFbExtractor.onProfileExtracted(best);
+
+                                var best = '';
+
+                                // 1. فحص عنوان الصفحة (document.title)
+                                var t = (document.title || '')
+                                    .replace(/\|\s*Facebook/gi, '')
+                                    .replace(/-\s*Facebook/gi, '')
+                                    .replace(/^\(\d+\)\s*/, '')
+                                    .trim();
+                                if (!isBad(t)) {
+                                    best = t;
+                                }
+
+                                // 2. فحص جميع وسوم h1 وتجاهل القائمة الجانبية "إدارة الملف الشخصي"
+                                if (!best) {
+                                    var hs = Array.from(document.querySelectorAll('h1, [role="main"] h1, [role="main"] span[dir="auto"]'));
+                                    for (var i = 0; i < hs.length; i++) {
+                                        var txt = (hs[i].innerText || '').trim();
+                                        if (!isBad(txt)) {
+                                            best = txt;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                // 3. فحص بيانات JSON المضمنة لاسم المستخدم الحالي
+                                if (!best) {
+                                    var html = document.documentElement ? document.documentElement.innerHTML : '';
+                                    var m = html.match(/"NAME"\s*:\s*"([^"\\]+)"/);
+                                    if (m && m[1] && !isBad(m[1])) {
+                                        try {
+                                            best = JSON.parse('"' + m[1] + '"');
+                                        } catch (e) {
+                                            best = m[1];
+                                        }
+                                    }
+                                }
+
+                                AndroidFbExtractor.onProfileExtracted(best || '');
                             })();
                             """.trimIndent(),
                             null
                         )
-                    }, 1800)
+                    }, 2200)
                     return
                 }
 
@@ -202,7 +268,7 @@ class FbLoginActivity : AppCompatActivity() {
                             """.trimIndent(),
                             null
                         )
-                    }, 2000)
+                    }, 2200)
                 }
             }
         }
@@ -222,7 +288,7 @@ class FbLoginActivity : AppCompatActivity() {
         }
         cm.flush()
         stage = "profile"
-        tvStatus.text = "جاري التحقق من الكوكيز واستخراج الاسم والصفحات..."
+        tvStatus.text = "جاري التحقق من الكوكيز واستخراج الاسم الحقيقي والصفحات..."
         webView.loadUrl("https://www.facebook.com/me")
     }
 
@@ -231,7 +297,11 @@ class FbLoginActivity : AppCompatActivity() {
         fun onProfileExtracted(name: String) {
             mainHandler.post {
                 if (stage != "profile") return@post
-                val cleanName = name.trim().ifEmpty { "حساب فيسبوك ($capturedUserId)" }
+                val cleanName = if (isInvalidAccountTitle(name)) {
+                    "حساب فيسبوك ($capturedUserId)"
+                } else {
+                    name.trim()
+                }
                 capturedName = cleanName
                 stage = "pages"
                 tvStatus.text = "تم التعرف على: $cleanName — جاري استخراج الصفحات المرتبطة..."
@@ -264,11 +334,9 @@ class FbLoginActivity : AppCompatActivity() {
     private fun verifySeatAndSave() {
         val existingAcc = if (targetAccountId > 0L) db.getAccountById(targetAccountId) else db.getAccountByFbId(capturedUserId)
         val finalNote = if (initialNote.isNotEmpty()) initialNote else (existingAcc?.note ?: "")
-        val oldValidName = existingAcc?.name?.takeIf {
-            it.isNotBlank() && !it.contains("غير مدعوم") && !it.equals("Facebook", ignoreCase = true)
-        }
-        val finalName = if (capturedName.isNotEmpty() && capturedName != "Facebook" && !capturedName.contains("غير مدعوم")) {
-            capturedName
+        val oldValidName = existingAcc?.name?.takeIf { !isInvalidAccountTitle(it) }
+        val finalName = if (!isInvalidAccountTitle(capturedName)) {
+            capturedName.trim()
         } else {
             oldValidName ?: "حساب ($capturedUserId)"
         }
