@@ -21,6 +21,9 @@ object BackupManager {
                 return Result.failure(IllegalStateException("قاعدة البيانات غير موجودة بعد"))
             }
 
+            // ترحيل أي كوكيز قديمة نصية إلى مشفّرة قبل التصدير، حتى لا
+            // تحتوي النسخة الاحتياطية على جلسات فيسبوك صريحة أبداً.
+            LocalDbHelper.getInstance(context).getAllAccounts()
             // ضمان تفريغ أي تعديلات معلقة في WAL/Journal قبل النسخ
             LocalDbHelper(context).writableDatabase.rawQuery("PRAGMA wal_checkpoint(FULL)", null)?.close()
 
@@ -71,6 +74,13 @@ object BackupManager {
             if (!tempFile.exists() || tempFile.length() < 100L) {
                 tempFile.delete()
                 return Result.failure(IllegalStateException("ملف النسخة الاحتياطية فارغ أو غير صالح"))
+            }
+            // التحقق من ترويسة SQLite قبل استبدال قاعدة البيانات الحالية
+            val header = ByteArray(16)
+            val read = FileInputStream(tempFile).use { it.read(header) }
+            if (read < 16 || !String(header, Charsets.US_ASCII).startsWith("SQLite format 3")) {
+                tempFile.delete()
+                return Result.failure(IllegalStateException("ملف النسخة الاحتياطية ليس قاعدة بيانات صالحة"))
             }
 
             if (dbFile.exists()) dbFile.delete()
